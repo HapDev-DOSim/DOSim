@@ -6,7 +6,7 @@ package com.keylerperales07.projectmountains.resimdos.runtime.asm
  * aceptan exactamente las mismas combinaciones.
  */
 internal enum class OperandForm {
-    /** Sin operandos: NOP, PUSHF, POPF, CLD, STD y las instrucciones de cadena (MOVSB, CMPSW...). */
+    /** Sin operandos: NOP, PUSHF, POPF, CLC, CLD, CBW, DAA, IRET y las instrucciones de cadena (MOVSB, CMPSW...). */
     NONE,
 
     /** Destino (registro o memoria) y fuente (registro, memoria o inmediato): MOV, ADD, SUB, CMP, AND, OR, XOR, TEST. */
@@ -37,7 +37,19 @@ internal enum class OperandForm {
     RETURN,
 
     /** INT número. */
-    INTERRUPT
+    INTERRUPT,
+
+    /** Registro de 16 bits y un puntero lejano en memoria (offset y segmento): LDS, LES. */
+    LOAD_POINTER,
+
+    /** IN AL|AX, puerto (número de 0 a 255 o DX). */
+    PORT_IN,
+
+    /** OUT puerto, AL|AX (el puerto es un número de 0 a 255 o DX). */
+    PORT_OUT,
+
+    /** ESC código, registro o memoria: el escape hacia el coprocesador 8087. */
+    ESCAPE
 }
 
 /**
@@ -88,8 +100,16 @@ internal object OpcodeTable {
         row("NOP", Op.NOP, OperandForm.NONE)
         row("PUSHF", Op.PUSHF, OperandForm.NONE)
         row("POPF", Op.POPF, OperandForm.NONE)
-        row("CLD", Op.CLD, OperandForm.NONE)
-        row("STD", Op.STD, OperandForm.NONE)
+        for ((mnemonic, op) in listOf(
+            "CLC" to Op.CLC, "STC" to Op.STC, "CMC" to Op.CMC, "CLD" to Op.CLD, "STD" to Op.STD,
+            "CLI" to Op.CLI, "STI" to Op.STI,
+            "CBW" to Op.CBW, "CWD" to Op.CWD,
+            "AAA" to Op.AAA, "AAS" to Op.AAS, "AAM" to Op.AAM, "AAD" to Op.AAD, "DAA" to Op.DAA, "DAS" to Op.DAS,
+            "XLAT" to Op.XLAT, "LAHF" to Op.LAHF, "SAHF" to Op.SAHF,
+            "INTO" to Op.INTO, "IRET" to Op.IRET, "HLT" to Op.HLT, "WAIT" to Op.WAIT
+        )) {
+            row(mnemonic, op, OperandForm.NONE)
+        }
 
         stringRow("MOVSB", Op.MOVS, 8)
         stringRow("MOVSW", Op.MOVS, 16)
@@ -104,7 +124,9 @@ internal object OpcodeTable {
 
         row("MOV", Op.MOV, OperandForm.TWO_WAY)
         row("ADD", Op.ADD, OperandForm.TWO_WAY)
+        row("ADC", Op.ADC, OperandForm.TWO_WAY)
         row("SUB", Op.SUB, OperandForm.TWO_WAY)
+        row("SBB", Op.SBB, OperandForm.TWO_WAY)
         row("CMP", Op.CMP, OperandForm.TWO_WAY)
         row("AND", Op.AND, OperandForm.TWO_WAY)
         row("OR", Op.OR, OperandForm.TWO_WAY)
@@ -117,6 +139,17 @@ internal object OpcodeTable {
         row("INC", Op.INC, OperandForm.ONE_RM)
         row("DEC", Op.DEC, OperandForm.ONE_RM)
         row("NOT", Op.NOT, OperandForm.ONE_RM)
+        row("NEG", Op.NEG, OperandForm.ONE_RM)
+        row("MUL", Op.MUL, OperandForm.ONE_RM)
+        row("IMUL", Op.IMUL, OperandForm.ONE_RM)
+        row("DIV", Op.DIV, OperandForm.ONE_RM)
+        row("IDIV", Op.IDIV, OperandForm.ONE_RM)
+
+        row("LDS", Op.LDS, OperandForm.LOAD_POINTER)
+        row("LES", Op.LES, OperandForm.LOAD_POINTER)
+        row("IN", Op.IN, OperandForm.PORT_IN)
+        row("OUT", Op.OUT, OperandForm.PORT_OUT)
+        row("ESC", Op.ESC, OperandForm.ESCAPE)
 
         row("SHL", Op.SHL, OperandForm.SHIFT)
         row("SAL", Op.SHL, OperandForm.SHIFT)
@@ -134,6 +167,14 @@ internal object OpcodeTable {
         row("CALL", Op.CALL, OperandForm.BRANCH)
         row("RET", Op.RET, OperandForm.RETURN)
         row("INT", Op.INT, OperandForm.INTERRUPT)
+
+        // Como los saltos condicionales, solo reciben una etiqueta. LOOPZ y LOOPNZ son alias.
+        row("LOOP", Op.LOOP, OperandForm.JUMP_LABEL)
+        row("LOOPE", Op.LOOPE, OperandForm.JUMP_LABEL)
+        row("LOOPZ", Op.LOOPE, OperandForm.JUMP_LABEL)
+        row("LOOPNE", Op.LOOPNE, OperandForm.JUMP_LABEL)
+        row("LOOPNZ", Op.LOOPNE, OperandForm.JUMP_LABEL)
+        row("JCXZ", Op.JCXZ, OperandForm.JUMP_LABEL)
 
         jump(Condition.O, "JO")
         jump(Condition.NO, "JNO")
@@ -155,13 +196,8 @@ internal object OpcodeTable {
         byMnemonic = rows.associateBy { it.mnemonic }
     }
 
-    /** Instrucciones del 8086 que la especificación promete pero los pasos siguientes del roadmap todavía no implementan. */
-    private val pending: Set<String> = (
-        "LDS LES XLAT LAHF SAHF IN OUT " +
-        "ADC SBB NEG MUL IMUL DIV IDIV CBW CWD AAA AAS AAM AAD DAA DAS " +
-        "RETF LOOP LOOPE LOOPZ LOOPNE LOOPNZ JCXZ " +
-        "INTO IRET HLT WAIT LOCK ESC CLC STC CMC CLI STI"
-    ).split(' ').toSet()
+    /** Instrucciones del 8086 que la especificación promete pero los pasos siguientes del roadmap todavía no implementan: solo queda RETF, que llega con los .EXE (Paso 6). */
+    private val pending: Set<String> = setOf("RETF")
 
     private val repeatPrefixes = mapOf(
         "REP" to RepeatPrefix.WHILE_EQUAL,
@@ -197,6 +233,38 @@ internal object OpcodeTable {
             OperandForm.INTERRUPT -> {
                 val number = (operands.singleOrNull() as? Operand.Immediate)?.value ?: invalid()
                 if (number !in 0..0xFF) invalid()
+                0
+            }
+
+            OperandForm.LOAD_POINTER -> {
+                if (operands.size != 2) invalid()
+                val dest = operands[0]
+                val source = operands[1]
+                if (dest !is Operand.Register || dest.register.group != RegisterGroup.GENERAL16) invalid()
+                if (source !is Operand.Memory || source.width == 8) invalid()
+                16
+            }
+
+            OperandForm.PORT_IN -> {
+                if (operands.size != 2) invalid()
+                val dest = operands[0] as? Operand.Register ?: invalid()
+                if (dest.register != RegisterName.AL && dest.register != RegisterName.AX) invalid()
+                if (!isPort(operands[1])) invalid()
+                dest.register.width
+            }
+
+            OperandForm.PORT_OUT -> {
+                if (operands.size != 2) invalid()
+                val source = operands[1] as? Operand.Register ?: invalid()
+                if (source.register != RegisterName.AL && source.register != RegisterName.AX) invalid()
+                if (!isPort(operands[0])) invalid()
+                source.register.width
+            }
+
+            OperandForm.ESCAPE -> {
+                if (operands.size != 2) invalid()
+                val code = operands[0] as? Operand.Immediate ?: invalid()
+                if (code.value !in 0..63 || operands[1] is Operand.Immediate) invalid()
                 0
             }
 
@@ -318,6 +386,11 @@ internal object OpcodeTable {
         is Operand.Memory -> operand.width
         is Operand.Immediate -> null
     }
+
+    /** Un puerto de E/S es un número de 0 a 255 o el registro DX. */
+    private fun isPort(operand: Operand): Boolean =
+        (operand is Operand.Immediate && operand.value in 0..0xFF) ||
+            (operand is Operand.Register && operand.register == RegisterName.DX)
 
     private fun isSegment(operand: Operand): Boolean =
         operand is Operand.Register && operand.register.group == RegisterGroup.SEGMENT
