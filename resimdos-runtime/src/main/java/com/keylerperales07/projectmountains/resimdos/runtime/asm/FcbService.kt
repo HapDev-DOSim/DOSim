@@ -37,7 +37,7 @@ internal class FcbBlockResult(val code: Int, val records: Int)
 internal class FcbService(
     private val machine: Machine,
     private val context: ProcessContext,
-    private val pspSegment: Int
+    val pspSegment: Int
 ) {
 
     private class Fcb(val segment: Int, val offset: Int)
