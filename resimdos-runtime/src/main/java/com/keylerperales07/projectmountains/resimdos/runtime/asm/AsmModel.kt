@@ -19,11 +19,18 @@ internal const val INSTRUCTION_SLOT_BYTES = 3
  * Error del lenguaje ASM, al leer el texto o al ejecutarlo. [line] es
  * el número de línea del archivo (la línea 1 es FILETYPE=ASM). Solo es
  * null cuando el fallo no pertenece a una línea concreta, como cuando
- * la ejecución cae sobre bytes de datos. Los textos van en inglés y
- * breves, al estilo MS-DOS.
+ * la ejecución cae sobre bytes de datos. [source] es el nombre del archivo
+ * cuando el error está en uno traído con INCLUDE; si es null, el error
+ * es del archivo principal. Dentro de una macro la línea citada es la de
+ * la llamada, no la del cuerpo. Los textos van en inglés y breves, al
+ * estilo MS-DOS.
  */
-internal class AsmException(val reason: String, val line: Int? = null) : Exception(reason) {
-    fun render(): String = if (line != null) "$reason in line $line" else reason
+internal class AsmException(val reason: String, val line: Int? = null, val source: String? = null) : Exception(reason) {
+    fun render(): String = when {
+        line == null -> reason
+        source == null -> "$reason in line $line"
+        else -> "$reason in line $line of $source"
+    }
 }
 
 /** Expresión de un operando, ya leída pero todavía sin valor: los símbolos se resuelven en la segunda pasada. */
@@ -70,14 +77,18 @@ internal sealed class Operand {
  * [OpcodeTable].
  */
 internal enum class Op {
-    MOV, ADD, SUB, CMP, INC, DEC,
+    MOV, ADD, ADC, SUB, SBB, CMP, INC, DEC, NEG,
+    MUL, IMUL, DIV, IDIV, CBW, CWD,
+    AAA, AAS, AAM, AAD, DAA, DAS,
     AND, OR, XOR, NOT, TEST,
     SHL, SHR, SAR, ROL, ROR, RCL, RCR,
-    LEA, XCHG,
+    LEA, LDS, LES, XCHG, XLAT, LAHF, SAHF, IN, OUT,
     PUSH, POP, PUSHF, POPF,
-    MOVS, CMPS, SCAS, LODS, STOS, CLD, STD,
-    JMP, JCC, CALL, RET,
-    NOP, INT
+    MOVS, CMPS, SCAS, LODS, STOS,
+    CLC, STC, CMC, CLD, STD, CLI, STI,
+    JMP, JCC, LOOP, LOOPE, LOOPNE, JCXZ, CALL, RET,
+    INT, INTO, IRET,
+    NOP, HLT, WAIT, ESC
 }
 
 /**
