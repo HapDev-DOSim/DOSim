@@ -61,6 +61,13 @@ internal class Machine {
     companion object {
         const val MEMORY_SIZE = 0x100000
 
+        /**
+         * Segmento "de ROM" donde apuntan los vectores de las interrupciones que atiende
+         * el simulador (INT 20h, 21h...): el desplazamiento del vector es el número del
+         * servicio. Un vector que apunta a cualquier otro segmento es código del programa.
+         */
+        const val HOST_SEGMENT = 0xF000
+
         // Posición de cada bandera dentro de la palabra de banderas del 8086.
         const val CF = 0x0001
         const val PF = 0x0004
