@@ -85,7 +85,17 @@ internal class InterruptHandler(
     /** Función 2Eh: DOS 1.x solo la guarda; no hay lecturas de verificación que hacer sobre una carpeta. */
     private var verifyWrites = false
 
+    /**
+     * Los servicios que atiende el simulador, por número. Los vectores de la tabla
+     * (0000:0000) de estas interrupciones apuntan a [Machine.HOST_SEGMENT], y el
+     * ejecutor llega aquí solo si el programa no los reemplazó con la función 25h.
+     */
     fun handle(number: Int, line: Int): Flow = when (number) {
+        // Es lo que hace DOS 1.x con una división por cero o con un cociente que no cabe.
+        0x00 -> throw AsmException("Divide overflow", line)
+        // INT 1 (paso a paso) e INT 3 (punto de interrupción) quedan para el depurador del SDK;
+        // INT 4, la de INTO, por omisión no hace nada (su vector apuntaba a un IRET).
+        0x01, 0x03, 0x04 -> Flow.CONTINUE
         0x20 -> Flow.TERMINATE
         0x21 -> dosFunction(line)
         0x25, 0x26 -> absoluteDiskAccess()
@@ -100,6 +110,13 @@ internal class InterruptHandler(
         return when (function) {
             0x00 -> Flow.TERMINATE
             0x01, 0x07, 0x08 -> readKey()
+            0x03 -> {
+                // Entrada auxiliar (COM1): no hay puerto serie, así que se responde fin de archivo (Ctrl-Z).
+                machine.writeRegister(RegisterName.AL, 0x1A)
+                Flow.CONTINUE
+            }
+            // Salida auxiliar e impresora: sin dispositivo conectado, el carácter de DL se descarta.
+            0x04, 0x05 -> Flow.CONTINUE
             0x02 -> {
                 console.write(machine.readRegister(RegisterName.DL))
                 Flow.CONTINUE
@@ -150,6 +167,8 @@ internal class InterruptHandler(
             0x21 -> withFcb(files::randomRead)
             0x22 -> withFcb(files::randomWrite)
             0x23 -> withFcb(files::fileSizeInRecords)
+            0x25 -> setVector()
+            0x26 -> createPsp()
             0x24 -> {
                 files.setRandomFromPosition(machine.readRegister(RegisterName.DS), machine.readRegister(RegisterName.DX))
                 Flow.CONTINUE
@@ -174,6 +193,21 @@ internal class InterruptHandler(
     private fun withFcb(action: (segment: Int, offset: Int) -> Int): Flow {
         val code = action(machine.readRegister(RegisterName.DS), machine.readRegister(RegisterName.DX))
         machine.writeRegister(RegisterName.AL, code)
+        return Flow.CONTINUE
+    }
+
+    /** 25h: AL = número de interrupción, DS:DX = el código que la atenderá. Escribe el vector en la tabla de 0000:0000. */
+    private fun setVector(): Flow {
+        val number = machine.readRegister(RegisterName.AL)
+        machine.writeWord(0, number * 4, machine.readRegister(RegisterName.DX))
+        machine.writeWord(0, number * 4 + 2, machine.readRegister(RegisterName.DS))
+        return Flow.CONTINUE
+    }
+
+    /** 26h: copia el PSP actual (256 bytes) al segmento DX, de donde un programa puede lanzar otro. */
+    private fun createPsp(): Flow {
+        val target = machine.readRegister(RegisterName.DX)
+        for (i in 0 until 256) machine.writeByte(target, i, machine.readByte(files.pspSegment, i))
         return Flow.CONTINUE
     }
 
