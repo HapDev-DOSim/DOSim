@@ -19,10 +19,14 @@ import java.io.ByteArrayOutputStream
  *
  * Una instancia sirve para un solo archivo; guarda el estado de esa lectura.
  */
-internal class AsmParser {
+internal class AsmParser(
+    /** Entrega el texto de un archivo para INCLUDE, o null si no existe. El parser no sabe de discos. */
+    private val includeLoader: (String) -> String? = { null }
+) {
 
     private class PendingCode(
         val line: Int,
+        val source: String?,
         val address: Int,
         val entry: OpcodeEntry,
         val repeat: RepeatPrefix,
@@ -33,14 +37,27 @@ internal class AsmParser {
         class Text(val chars: String) : DataElement()
         class Value(val expr: Expr) : DataElement()
         object Blank : DataElement()
+
+        /** "n DUP (...)": el contenido entre paréntesis repetido [count] veces. */
+        class Repeat(val count: Int, val elements: List<DataElement>) : DataElement()
     }
 
+    /** [unit] es lo que mide cada valor: 1 byte (DB), 2 (DW) o 4 (DD). */
     private class PendingData(
         val line: Int,
+        val source: String?,
         val address: Int,
-        val isWord: Boolean,
+        val unit: Int,
         val elements: List<DataElement>
     )
+
+    private class Macro(val params: List<String>, val locals: List<String>, val body: List<String>)
+
+    /** Una macro mientras se lee su cuerpo, entre "nombre MACRO" y ENDM. */
+    private class MacroBuilder(val name: String, val params: List<String>, val startLine: Int) {
+        val locals = mutableListOf<String>()
+        val body = mutableListOf<String>()
+    }
 
     private val symbols = mutableMapOf<String, Int>()
     private val pendingCode = mutableListOf<PendingCode>()
@@ -48,23 +65,62 @@ internal class AsmParser {
     private var counter = COM_ORIGIN
     private var originDeclared = false
 
+    private val macros = mutableMapOf<String, Macro>()
+    private var macroBuilder: MacroBuilder? = null
+    private var expansionDepth = 0
+
+    /** Cuántas macros se han expandido: da un número distinto a las etiquetas LOCAL de cada expansión. */
+    private var expansionCount = 0
+
+    /** Procedimientos abiertos con PROC y todavía sin ENDP: nombre y línea. */
+    private val openProcedures = mutableListOf<Pair<String, Int>>()
+
+    /** Archivo que se está leyendo: null es el principal; otro nombre, un INCLUDE. */
+    private var currentSource: String? = null
+    private var includeDepth = 0
+
     fun parse(source: String): ProgramImage {
-        val lines = source.split('\n')
-        for ((index, rawLine) in lines.withIndex()) {
-            val text = removeComment(rawLine.trimEnd('\r')).trim()
-            if (text.isEmpty()) continue
-            // La línea 1 solo anuncia el tipo; el cargador ya la leyó. Se salta SIN
-            // quitarla del texto para que los números de línea de los errores
-            // coincidan con los del archivo.
-            if (index == 0 && text.replace(" ", "").uppercase() == "FILETYPE=ASM") continue
-            readLine(text, index + 1)
-        }
+        readSource(source, null)
+        macroBuilder?.let { throw AsmException("Missing ENDM", it.startLine) }
+        openProcedures.firstOrNull()?.let { throw AsmException("Missing ENDP", it.second) }
         return resolve()
+    }
+
+    /**
+     * Lee un archivo de texto: el principal ([name] null) o uno traído con
+     * INCLUDE. Un error de un archivo incluido se marca con su nombre, para
+     * no confundir su número de línea con uno del principal.
+     */
+    private fun readSource(source: String, name: String?) {
+        val outer = currentSource
+        currentSource = name
+        try {
+            for ((index, rawLine) in source.split('\n').withIndex()) {
+                val text = removeComment(rawLine.trimEnd('\r')).trim()
+                if (text.isEmpty()) continue
+                // La línea 1 solo anuncia el tipo; el cargador ya la leyó. Se salta SIN
+                // quitarla del texto para que los números de línea de los errores
+                // coincidan con los del archivo.
+                if (index == 0 && text.replace(" ", "").uppercase() == "FILETYPE=ASM") continue
+                readLine(text, index + 1)
+            }
+        } catch (e: AsmException) {
+            if (name != null && e.source == null) throw AsmException(e.reason, e.line, name)
+            throw e
+        } finally {
+            currentSource = outer
+        }
     }
 
     // ---------------------------------------------------------------- primera pasada
 
     private fun readLine(text: String, line: Int) {
+        // Entre "nombre MACRO" y ENDM las líneas no se ejecutan ni se validan: se guardan.
+        if (macroBuilder != null) {
+            collectMacroLine(text, line)
+            return
+        }
+
         var rest = text
         var label: String? = null
 
@@ -109,23 +165,157 @@ internal class AsmParser {
                 if (value != COM_ORIGIN) throw AsmException("Invalid operand", line)
                 originDeclared = true
             }
-            "DB", "DW" -> {
+            "DB", "DW", "DD" -> {
                 if (label != null) define(label, counter, line)
-                readData(isWord = mnemonic == "DW", operandText = operandText, line = line)
+                val unit = when (mnemonic) {
+                    "DB" -> 1
+                    "DW" -> 2
+                    else -> 4
+                }
+                readData(unit, operandText, line)
+            }
+            "MACRO" -> {
+                if (label == null) throw AsmException("Syntax error", line)
+                startMacro(label, operandText, line)
+            }
+            // Un ENDM que llega aquí no tiene MACRO que cerrar.
+            "ENDM" -> throw AsmException("Syntax error", line)
+            "PROC" -> {
+                if (label == null) throw AsmException("Syntax error", line)
+                val kind = operandText.uppercase()
+                // Los procedimientos FAR (y su RETF) llegan con los .EXE, en el Paso 6.
+                if (kind == "FAR") throw AsmException("Not supported yet", line)
+                if (kind.isNotEmpty() && kind != "NEAR") throw AsmException("Syntax error", line)
+                define(label, counter, line)
+                openProcedures += label.uppercase() to line
+            }
+            "ENDP" -> {
+                val open = openProcedures.removeLastOrNull()
+                if (label == null || open == null || open.first != label.uppercase()) {
+                    throw AsmException("Syntax error", line)
+                }
+            }
+            "INCLUDE" -> {
+                if (label != null || operandText.isEmpty()) throw AsmException("Syntax error", line)
+                includeFile(operandText.trim().trim('"', '\''), line)
             }
             else -> {
                 if (label != null) define(label, counter, line)
+                val macro = macros[mnemonic]
                 val prefix = OpcodeTable.repeatPrefix(mnemonic)
-                if (prefix == null) {
-                    readInstruction(mnemonic, operandText, line, RepeatPrefix.NONE)
-                } else {
-                    // REP MOVSB: el prefijo y la instrucción de cadena van en la misma línea.
-                    val inner = operandText.takeWhile { !it.isWhitespace() }
-                    if (inner.isEmpty()) throw AsmException("Syntax error", line)
-                    readInstruction(inner.uppercase(), operandText.substring(inner.length).trim(), line, prefix)
+                when {
+                    macro != null -> expandMacro(macro, operandText, line)
+                    // LOCK solo bloquea el bus en un multiprocesador: aquí no cambia nada.
+                    mnemonic == "LOCK" -> readPrefixed(operandText, line, RepeatPrefix.NONE)
+                    prefix != null -> readPrefixed(operandText, line, prefix)
+                    else -> readInstruction(mnemonic, operandText, line, RepeatPrefix.NONE)
                 }
             }
         }
+    }
+
+    /** REP MOVSB, LOCK XCHG...: el prefijo y la instrucción van en la misma línea. */
+    private fun readPrefixed(text: String, line: Int, repeat: RepeatPrefix) {
+        val inner = text.takeWhile { !it.isWhitespace() }
+        if (inner.isEmpty()) throw AsmException("Syntax error", line)
+        readInstruction(inner.uppercase(), text.substring(inner.length).trim(), line, repeat)
+    }
+
+    // ---------------------------------------------------------------- macros e INCLUDE
+
+    private fun startMacro(name: String, parameterText: String, line: Int) {
+        val key = name.uppercase()
+        if (macros.containsKey(key) || symbols.containsKey(key)) throw AsmException("Duplicate symbol", line)
+
+        val params = if (parameterText.isEmpty()) emptyList() else splitList(parameterText, line)
+        for (param in params) {
+            if (!LABEL_PATTERN.matches(param) || RegisterName.fromText(param) != null || isKnownWord(param)) {
+                throw AsmException("Syntax error", line)
+            }
+        }
+        macroBuilder = MacroBuilder(key, params, line)
+    }
+
+    private fun collectMacroLine(text: String, line: Int) {
+        val builder = checkNotNull(macroBuilder)
+        val word = text.takeWhile { !it.isWhitespace() }.uppercase()
+        val rest = text.substring(word.length).trim()
+        val restUpper = rest.uppercase()
+
+        when {
+            word == "ENDM" -> {
+                macros[builder.name] = Macro(builder.params, builder.locals.toList(), builder.body.toList())
+                macroBuilder = null
+            }
+            // LOCAL declara etiquetas que cada expansión renombra, para que dos llamadas no choquen.
+            word == "LOCAL" -> {
+                val names = splitList(rest, line)
+                if (names.any { !LABEL_PATTERN.matches(it) }) throw AsmException("Syntax error", line)
+                builder.locals += names
+            }
+            restUpper == "MACRO" || restUpper.startsWith("MACRO ") -> throw AsmException("Syntax error", line)
+            else -> builder.body += text
+        }
+    }
+
+    /**
+     * Sustituye cada parámetro por su argumento (texto tal cual, sin evaluar)
+     * y lee las líneas resultantes como si estuvieran escritas en el lugar de
+     * la llamada. Los errores citan la línea de la llamada.
+     */
+    private fun expandMacro(macro: Macro, argumentText: String, line: Int) {
+        val arguments = if (argumentText.isEmpty()) emptyList() else splitList(argumentText, line)
+        if (arguments.size > macro.params.size) throw AsmException("Invalid operand", line)
+        if (expansionDepth >= MAX_MACRO_DEPTH) throw AsmException("Macro nesting too deep", line)
+
+        expansionCount++
+        val values = HashMap<String, String>()
+        for ((index, name) in macro.params.withIndex()) values[name.uppercase()] = arguments.getOrElse(index) { "" }
+        for (name in macro.locals) values[name.uppercase()] = "@@${expansionCount}_$name"
+
+        expansionDepth++
+        for (bodyLine in macro.body) {
+            val expanded = substitute(bodyLine, values).trim()
+            if (expanded.isNotEmpty()) readLine(expanded, line)
+        }
+        expansionDepth--
+    }
+
+    /** Reemplaza palabras completas fuera de comillas; los números (0Ah, 10) se copian enteros para no tocar un "Ah" dentro de un hexadecimal. */
+    private fun substitute(text: String, values: Map<String, String>): String {
+        val out = StringBuilder()
+        var quote: Char? = null
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (quote != null) {
+                out.append(ch)
+                if (ch == quote) quote = null
+                i++
+            } else if (ch == '\'' || ch == '"') {
+                quote = ch
+                out.append(ch)
+                i++
+            } else if (ch.isLetterOrDigit() || ch == '_' || ch == '@') {
+                var end = i
+                while (end < text.length && (text[end].isLetterOrDigit() || text[end] == '_' || text[end] == '@')) end++
+                val word = text.substring(i, end)
+                out.append(if (ch.isDigit()) word else values[word.uppercase()] ?: word)
+                i = end
+            } else {
+                out.append(ch)
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun includeFile(name: String, line: Int) {
+        if (includeDepth >= MAX_INCLUDE_DEPTH) throw AsmException("Include nesting too deep", line)
+        val text = includeLoader(name) ?: throw AsmException("Include file not found", line)
+        includeDepth++
+        readSource(text, name.uppercase())
+        includeDepth--
     }
 
     private fun readInstruction(mnemonic: String, operandText: String, line: Int, repeat: RepeatPrefix) {
@@ -144,37 +334,51 @@ internal class AsmParser {
         } else {
             splitList(operandText, line).map { readOperand(it, line) }
         }
-        pendingCode += PendingCode(line, counter, entry, repeat, operands)
-        advance(INSTRUCTION_SLOT_BYTES, line)
+        pendingCode += PendingCode(line, currentSource, counter, entry, repeat, operands)
+        advance(INSTRUCTION_SLOT_BYTES.toLong(), line)
     }
 
-    private fun readData(isWord: Boolean, operandText: String, line: Int) {
+    private fun readData(unit: Int, operandText: String, line: Int) {
         if (operandText.isEmpty()) throw AsmException("Syntax error", line)
 
-        val elements = splitList(operandText, line).map { piece ->
-            if (piece == "?") return@map DataElement.Blank
-            val quoted = readQuoted(piece)
-            if (quoted != null && !isWord) {
-                if (quoted.isEmpty() || quoted.any { it.code > 0xFF }) throw AsmException("Invalid operand", line)
-                DataElement.Text(quoted)
-            } else {
-                DataElement.Value(parseExpression(piece, line))
-            }
-        }
-
-        val size = elements.fold(0) { total, element ->
-            total + when (element) {
-                is DataElement.Text -> element.chars.length
-                else -> if (isWord) 2 else 1
-            }
-        }
-        pendingData += PendingData(line, counter, isWord, elements)
-        advance(size, line)
+        val elements = splitList(operandText, line).map { readDataElement(it, unit, line) }
+        pendingData += PendingData(line, currentSource, counter, unit, elements)
+        advance(sizeOfAll(elements, unit), line)
     }
 
-    private fun advance(bytes: Int, line: Int) {
-        counter += bytes
-        if (counter > MAX_END_OFFSET) throw AsmException("Program too large", line)
+    private fun readDataElement(piece: String, unit: Int, line: Int): DataElement {
+        if (piece == "?") return DataElement.Blank
+
+        val quoted = readQuoted(piece)
+        if (quoted != null && unit == 1) {
+            if (quoted.isEmpty() || quoted.any { it.code > 0xFF }) throw AsmException("Invalid operand", line)
+            return DataElement.Text(quoted)
+        }
+
+        val duplicate = if (quoted == null) DUP_PATTERN.matchEntire(piece) else null
+        if (duplicate != null) {
+            // El número de repeticiones tiene que conocerse ya: de él depende cuánto mide el dato.
+            val count = evaluate(parseExpression(duplicate.groupValues[1], line), counter, line)
+            if (count < 0) throw AsmException("Invalid operand", line)
+            val inner = splitList(duplicate.groupValues[2], line).map { readDataElement(it, unit, line) }
+            return DataElement.Repeat(count, inner)
+        }
+        return DataElement.Value(parseExpression(piece, line))
+    }
+
+    /** Bytes que ocupa un elemento. Los DUP se recortan a un tope: basta con saber que ya no caben. */
+    private fun sizeOf(element: DataElement, unit: Int): Long = when (element) {
+        is DataElement.Text -> element.chars.length.toLong()
+        is DataElement.Repeat -> minOf(element.count.toLong() * sizeOfAll(element.elements, unit), SIZE_CAP)
+        else -> unit.toLong()
+    }
+
+    private fun sizeOfAll(elements: List<DataElement>, unit: Int): Long =
+        elements.fold(0L) { total, element -> total + sizeOf(element, unit) }
+
+    private fun advance(bytes: Long, line: Int) {
+        if (counter + bytes > MAX_END_OFFSET) throw AsmException("Program too large", line)
+        counter += bytes.toInt()
     }
 
     private fun define(name: String, value: Int, line: Int) {
@@ -196,7 +400,7 @@ internal class AsmParser {
 
     private fun isKnownWord(word: String): Boolean {
         val key = word.uppercase()
-        return key in DIRECTIVES || key in PLANNED_DIRECTIVES || OpcodeTable.find(key) != null ||
+        return key in DIRECTIVES || key in PLANNED_DIRECTIVES || key in macros || OpcodeTable.find(key) != null ||
             OpcodeTable.isPending(key) || OpcodeTable.repeatPrefix(key) != null
     }
 
@@ -204,9 +408,21 @@ internal class AsmParser {
 
     private fun resolve(): ProgramImage {
         val instructions = HashMap<Int, Instruction>()
-        for (item in pendingCode) instructions[item.address] = buildInstruction(item)
-        val blocks = pendingData.map { buildData(it) }
+        for (item in pendingCode) {
+            instructions[item.address] = attributing(item.source) { buildInstruction(item) }
+        }
+        val blocks = pendingData.map { item -> attributing(item.source) { buildData(item) } }
         return ProgramImage(COM_ORIGIN, counter, blocks, instructions)
+    }
+
+    /** En la segunda pasada un error ya no sabe de qué archivo venía la línea: se le agrega aquí. */
+    private fun <T> attributing(source: String?, block: () -> T): T {
+        try {
+            return block()
+        } catch (e: AsmException) {
+            if (source != null && e.source == null) throw AsmException(e.reason, e.line, source)
+            throw e
+        }
     }
 
     private fun evaluate(expr: Expr, here: Int, line: Int): Int = when (expr) {
@@ -231,23 +447,29 @@ internal class AsmParser {
 
     private fun buildData(item: PendingData): DataBlock {
         val buffer = ByteArrayOutputStream()
-        for (element in item.elements) {
+        writeElements(item, item.elements, buffer)
+        return DataBlock(item.address, buffer.toByteArray())
+    }
+
+    private fun writeElements(item: PendingData, elements: List<DataElement>, buffer: ByteArrayOutputStream) {
+        for (element in elements) {
             when (element) {
                 is DataElement.Text -> element.chars.forEach { buffer.write(it.code) }
-                is DataElement.Blank -> {
-                    buffer.write(0)
-                    if (item.isWord) buffer.write(0)
-                }
+                is DataElement.Blank -> repeat(item.unit) { buffer.write(0) }
+                is DataElement.Repeat -> repeat(element.count) { writeElements(item, element.elements, buffer) }
                 is DataElement.Value -> {
                     val value = evaluate(element.expr, item.address, item.line)
-                    val allowed = if (item.isWord) -0x8000..0xFFFF else -0x80..0xFF
+                    val allowed = when (item.unit) {
+                        1 -> -0x80..0xFF
+                        2 -> -0x8000..0xFFFF
+                        else -> Int.MIN_VALUE..Int.MAX_VALUE
+                    }
                     if (value !in allowed) throw AsmException("Invalid operand", item.line)
-                    buffer.write(value and 0xFF)
-                    if (item.isWord) buffer.write((value shr 8) and 0xFF)
+                    // Primero el byte bajo: así se guardan las palabras y dobles palabras en el 8086.
+                    for (i in 0 until item.unit) buffer.write((value shr (8 * i)) and 0xFF)
                 }
             }
         }
-        return DataBlock(item.address, buffer.toByteArray())
     }
 
     private fun buildInstruction(item: PendingCode): Instruction {
@@ -402,16 +624,23 @@ internal class AsmParser {
         /** Hasta aquí puede crecer el programa; el resto del segmento queda para la pila (SP arranca en FFFEh). */
         const val MAX_END_OFFSET = 0xFF00
 
-        private val DIRECTIVES = setOf("ORG", "DB", "DW", "EQU")
+        private val DIRECTIVES = setOf(
+            "ORG", "DB", "DW", "DD", "EQU", "PROC", "ENDP", "INCLUDE", "MACRO", "ENDM", "LOCK"
+        )
+
+        private const val MAX_MACRO_DEPTH = 16
+        private const val MAX_INCLUDE_DEPTH = 8
+
+        /** Tope para el tamaño de un DUP: un poco más que lo que cabe en el segmento, para que el error sea "Program too large". */
+        private const val SIZE_CAP = MAX_END_OFFSET + 1L
 
         /** Directivas que la especificación promete pero los pasos siguientes del roadmap todavía no implementan. */
-        private val PLANNED_DIRECTIVES = setOf(
-            "DD", "DUP", "PROC", "ENDP", "SEGMENT", "ENDS", "ASSUME", "END", "INCLUDE", "MACRO", "ENDM"
-        )
+        private val PLANNED_DIRECTIVES = setOf("SEGMENT", "ENDS", "ASSUME", "END")
 
         private val INDIRECT_BASES = setOf("BX", "SI", "DI")
 
         private val LABEL_PATTERN = Regex("[A-Za-z_@][A-Za-z0-9_@]*")
+        private val DUP_PATTERN = Regex("^(.+?)\\s+DUP\\s*\\((.*)\\)$", RegexOption.IGNORE_CASE)
         private val NAME_TOKEN = Regex("\\b[A-Za-z_@][A-Za-z0-9_@]*\\b")
         private val JUMP_HINT = Regex("^(SHORT|NEAR)\\s+", RegexOption.IGNORE_CASE)
         private val PTR_PREFIX = Regex("^(BYTE|WORD)\\s+PTR\\s+", RegexOption.IGNORE_CASE)
@@ -484,8 +713,10 @@ private class ExprReader(private val text: String, private val line: Int) {
     private fun readNumber(): Expr {
         val word = readWord().uppercase()
         // Sufijo h = hexadecimal (0Ah, 100h); sin sufijo = decimal. El 0 inicial de 0Ah es parte del número.
-        val value = if (word.endsWith("H")) word.dropLast(1).toIntOrNull(16) else word.toIntOrNull()
-        return Expr.Literal(value ?: throw AsmException("Syntax error", line))
+        val value = if (word.endsWith("H")) word.dropLast(1).toLongOrNull(16) else word.toLongOrNull()
+        // Hasta 32 bits sin signo (un DD como 0FFFFFFFFh); el valor se guarda como Int con su mismo patrón de bits.
+        if (value == null || value !in 0L..0xFFFFFFFFL) throw AsmException("Syntax error", line)
+        return Expr.Literal(value.toInt())
     }
 
     private fun readName(): Expr {
