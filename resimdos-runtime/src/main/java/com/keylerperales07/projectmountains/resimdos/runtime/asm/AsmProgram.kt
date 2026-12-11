@@ -1,5 +1,6 @@
 package com.keylerperales07.projectmountains.resimdos.runtime.asm
 
+import com.keylerperales07.projectmountains.resimdos.fs.VirtualFileSystemException
 import com.keylerperales07.projectmountains.resimdos.runtime.ProcessContext
 import com.keylerperales07.projectmountains.resimdos.runtime.ProgramFormat
 import com.keylerperales07.projectmountains.resimdos.runtime.ProgramStep
@@ -80,7 +81,7 @@ internal class AsmProgram(
     }
 
     private fun load(context: ProcessContext): LiveProgram {
-        val image = AsmParser().parse(sourceText)
+        val image = AsmParser { name -> readInclude(context, name) }.parse(sourceText)
         val machine = Machine()
         loadCom(machine, image)
 
@@ -88,6 +89,14 @@ internal class AsmProgram(
         val files = FcbService(machine, context, COM_SEGMENT)
         val interrupts = InterruptHandler(machine, console, context.keyboard, files, context.shellContext.clock)
         return LiveProgram(image, machine, InstructionExecutor(machine, interrupts), console, files)
+    }
+
+    /** El texto de un archivo para INCLUDE, buscado en el directorio actual como cualquier otro archivo; null si no existe. */
+    private fun readInclude(context: ProcessContext, name: String): String? = try {
+        val shell = context.shellContext
+        String(shell.drive.readFile(shell.resolvePath(name)))
+    } catch (e: VirtualFileSystemException) {
+        null
     }
 
     /**
@@ -101,6 +110,14 @@ internal class AsmProgram(
         for (segmentRegister in listOf(RegisterName.CS, RegisterName.DS, RegisterName.ES, RegisterName.SS)) {
             machine.writeRegister(segmentRegister, COM_SEGMENT)
         }
+        // Tabla de vectores en 0000:0000: las interrupciones que atiende el simulador apuntan
+        // al segmento "de ROM", con su número como desplazamiento. Un programa puede
+        // reemplazarlas (función 25h) y devolverlas copiando de nuevo el vector original.
+        for (number in HOST_INTERRUPTS) {
+            machine.writeWord(0, number * 4, number)
+            machine.writeWord(0, number * 4 + 2, Machine.HOST_SEGMENT)
+        }
+
         machine.ip = image.entryOffset
         machine.writeRegister(RegisterName.SP, 0xFFFE)
         machine.flags = Machine.IF
@@ -169,6 +186,9 @@ internal class AsmProgram(
     }
 
     companion object {
+        /** Las interrupciones con servicio propio: división (0), paso a paso (1), punto de interrupción (3), INTO (4), terminar (20h), DOS (21h), disco (25h, 26h) y residente (27h). */
+        private val HOST_INTERRUPTS = listOf(0x00, 0x01, 0x03, 0x04, 0x20, 0x21, 0x25, 0x26, 0x27)
+
         /** Desplazamiento del PSP donde están los bytes CD 20 (INT 20h). */
         const val PSP_EXIT_OFFSET = 0
 
