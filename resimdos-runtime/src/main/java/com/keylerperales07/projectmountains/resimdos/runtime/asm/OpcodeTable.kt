@@ -30,10 +30,14 @@ internal enum class OperandForm {
     /** Salto condicional: solo una etiqueta. */
     JUMP_LABEL,
 
-    /** JMP y CALL: una etiqueta, o un registro/palabra de memoria con la dirección (salto indirecto). */
+    /**
+     * JMP y CALL: una etiqueta, un registro o palabra de memoria con la dirección
+     * (salto indirecto cercano), una dirección lejana (JMP FAR etiqueta) o una
+     * doble palabra de memoria con segmento y desplazamiento (JMP DWORD PTR [vector]).
+     */
     BRANCH,
 
-    /** RET, con un número opcional de bytes que se descartan de la pila. */
+    /** RET y RETF, con un número opcional de bytes que se descartan de la pila. */
     RETURN,
 
     /** INT número. */
@@ -166,6 +170,7 @@ internal object OpcodeTable {
         row("JMP", Op.JMP, OperandForm.BRANCH)
         row("CALL", Op.CALL, OperandForm.BRANCH)
         row("RET", Op.RET, OperandForm.RETURN)
+        row("RETF", Op.RETF, OperandForm.RETURN)
         row("INT", Op.INT, OperandForm.INTERRUPT)
 
         // Como los saltos condicionales, solo reciben una etiqueta. LOOPZ y LOOPNZ son alias.
@@ -196,8 +201,8 @@ internal object OpcodeTable {
         byMnemonic = rows.associateBy { it.mnemonic }
     }
 
-    /** Instrucciones del 8086 que la especificación promete pero los pasos siguientes del roadmap todavía no implementan: solo queda RETF, que llega con los .EXE (Paso 6). */
-    private val pending: Set<String> = setOf("RETF")
+    /** Instrucciones del 8086 que la especificación promete pero el roadmap todavía no implementa: ya no queda ninguna. */
+    private val pending: Set<String> = emptySet()
 
     private val repeatPrefixes = mapOf(
         "REP" to RepeatPrefix.WHILE_EQUAL,
@@ -223,6 +228,13 @@ internal object OpcodeTable {
      */
     fun checkOperands(entry: OpcodeEntry, operands: List<Operand>, line: Int): Int {
         fun invalid(): Nothing = throw AsmException("Invalid operand", line)
+
+        // Los destinos lejanos y las dobles palabras solo tienen sentido en JMP y CALL.
+        if (entry.form != OperandForm.BRANCH &&
+            operands.any { it is Operand.FarPointer || (it is Operand.Memory && it.width == 32) }
+        ) {
+            invalid()
+        }
 
         return when (entry.form) {
             OperandForm.NONE -> {
@@ -279,8 +291,9 @@ internal object OpcodeTable {
                 when (target) {
                     is Operand.Immediate -> if (target.value !in 0..0xFFFF) invalid()
                     is Operand.Register -> if (target.register.width != 16 || isSegment(target)) invalid()
-                    // Un salto indirecto lee una palabra con la dirección; BYTE PTR no tiene sentido.
+                    // Un salto indirecto lee una palabra con la dirección (o dos, si es DWORD PTR); BYTE PTR no tiene sentido.
                     is Operand.Memory -> if (target.width == 8) invalid()
+                    is Operand.FarPointer -> Unit
                 }
                 16
             }
@@ -308,6 +321,7 @@ internal object OpcodeTable {
                         if (entry.op == Op.POP && target.register == RegisterName.CS) invalid()
                     }
                     is Operand.Memory -> if (target.width == 8) invalid()
+                    is Operand.FarPointer -> invalid()
                 }
                 16
             }
@@ -384,7 +398,7 @@ internal object OpcodeTable {
     private fun widthOf(operand: Operand): Int? = when (operand) {
         is Operand.Register -> operand.register.width
         is Operand.Memory -> operand.width
-        is Operand.Immediate -> null
+        is Operand.Immediate, is Operand.FarPointer -> null
     }
 
     /** Un puerto de E/S es un número de 0 a 255 o el registro DX. */
