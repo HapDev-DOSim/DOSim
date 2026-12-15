@@ -115,7 +115,15 @@ internal class InstructionExecutor(
             Op.PUSHF -> push((machine.flags and Machine.FLAG_MASK) or FLAGS_ALWAYS_SET)
             Op.POPF -> machine.flags = pop() and Machine.FLAG_MASK
 
-            Op.JMP -> machine.ip = branchTarget(operands[0])
+            Op.JMP -> {
+                val far = farTargetOf(operands[0])
+                if (far == null) {
+                    machine.ip = branchTarget(operands[0])
+                } else {
+                    machine.writeRegister(RegisterName.CS, far.first)
+                    machine.ip = far.second
+                }
+            }
             Op.LOOP, Op.LOOPE, Op.LOOPNE -> {
                 val remaining = (machine.readRegister(RegisterName.CX) - 1) and 0xFFFF
                 machine.writeRegister(RegisterName.CX, remaining)
@@ -134,12 +142,21 @@ internal class InstructionExecutor(
             }
             Op.CALL -> {
                 // El destino se lee antes de apilar: un CALL indirecto podría depender de la pila.
-                val target = branchTarget(operands[0])
+                val far = farTargetOf(operands[0])
+                val nearTarget = if (far == null) branchTarget(operands[0]) else 0
+                // Una llamada lejana guarda también CS: primero el segmento y luego el desplazamiento.
+                if (far != null) push(machine.readRegister(RegisterName.CS))
                 push(instruction.nextAddress)
-                machine.ip = target
+                if (far == null) {
+                    machine.ip = nearTarget
+                } else {
+                    machine.writeRegister(RegisterName.CS, far.first)
+                    machine.ip = far.second
+                }
             }
-            Op.RET -> {
+            Op.RET, Op.RETF -> {
                 machine.ip = pop()
+                if (instruction.op == Op.RETF) machine.writeRegister(RegisterName.CS, pop())
                 // RET n descarta además n bytes de parámetros que el llamador dejó apilados.
                 val discard = (operands.firstOrNull() as Operand.Immediate?)?.value ?: 0
                 machine.writeRegister(RegisterName.SP, machine.readRegister(RegisterName.SP) + discard)
@@ -189,11 +206,50 @@ internal class InstructionExecutor(
         return Flow.CONTINUE
     }
 
+    /**
+     * Un programa que engancha una interrupción y después salta al vector original
+     * (JMP DWORD PTR [original], o PUSHF + CALL DWORD PTR [original]) cae en el
+     * segmento "de ROM" con el desplazamiento del servicio. Como allí no hay código,
+     * el bucle de ejecución llama a esta función: atiende el servicio y vuelve al
+     * llamador como lo haría su IRET, pero conservando las banderas que dejó el
+     * servicio (CF con un error, por ejemplo) y recuperando solo IF y TF.
+     */
+    fun runService(line: Int): Flow {
+        val flow = interrupts.handle(machine.ip, line)
+        // Si falta la tecla no se retorna: al reanudar se vuelve a entrar con el mismo IP.
+        if (flow == Flow.CONTINUE || flow == Flow.IDLE) {
+            machine.ip = pop()
+            machine.writeRegister(RegisterName.CS, pop())
+            val saved = pop()
+            val kept = Machine.IF or Machine.TF
+            machine.flags = (machine.flags and kept.inv()) or (saved and kept)
+        }
+        return flow
+    }
+
     private fun service(number: Int, instruction: Instruction): Flow {
         val flow = interrupts.handle(number, instruction.line)
         // Sin tecla no hay resultado que guardar: al reanudar se vuelve a ejecutar este mismo INT.
         if (flow == Flow.NEEDS_KEY) machine.ip = instruction.address
         return flow
+    }
+
+    /**
+     * Segmento y desplazamiento de un salto lejano, o null si el salto es cercano. Viene
+     * escrito en el programa (JMP FAR etiqueta) o guardado en memoria como doble palabra
+     * (JMP DWORD PTR [vector]): primero el desplazamiento y después el segmento.
+     */
+    private fun farTargetOf(operand: Operand): Pair<Int, Int>? = when (operand) {
+        is Operand.FarPointer -> operand.segment to operand.offset
+        is Operand.Memory ->
+            if (operand.width == 32) {
+                val segment = machine.readRegister(operand.segment)
+                val offset = effectiveOffset(operand)
+                machine.readWord(segment, offset + 2) to machine.readWord(segment, offset)
+            } else {
+                null
+            }
+        else -> null
     }
 
     /** Destino de un salto o llamada: la etiqueta, o la dirección que guarda el registro o la palabra de memoria. */
@@ -205,6 +261,7 @@ internal class InstructionExecutor(
     private fun read(operand: Operand, width: Int): Int = when (operand) {
         is Operand.Register -> machine.readRegister(operand.register)
         is Operand.Immediate -> operand.value and maskOf(width)
+        is Operand.FarPointer -> throw IllegalStateException("Dirección lejana como dato: el parser debió rechazarla")
         is Operand.Memory -> {
             val segment = machine.readRegister(operand.segment)
             val offset = effectiveOffset(operand)
@@ -221,6 +278,7 @@ internal class InstructionExecutor(
                 if (width == 8) machine.writeByte(segment, offset, value) else machine.writeWord(segment, offset, value)
             }
             is Operand.Immediate -> throw IllegalStateException("Destino inmediato: el parser debió rechazarlo")
+            is Operand.FarPointer -> throw IllegalStateException("Dirección lejana como destino: el parser debió rechazarla")
         }
     }
 
