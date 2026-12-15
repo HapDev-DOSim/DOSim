@@ -47,6 +47,9 @@ internal sealed class RawOperand {
     class Register(val register: RegisterName) : RawOperand()
     class Immediate(val expr: Expr) : RawOperand()
 
+    /** Destino lejano escrito con FAR (JMP FAR etiqueta): se resuelve a segmento y desplazamiento. */
+    class Far(val expr: Expr) : RawOperand()
+
     /** [base] es BX, SI o DI en el modo indirecto; [address] es la dirección del modo directo. [width] solo viene si el texto dijo BYTE PTR o WORD PTR. */
     class Memory(
         val base: RegisterName?,
@@ -60,6 +63,9 @@ internal sealed class RawOperand {
 internal sealed class Operand {
     class Register(val register: RegisterName) : Operand()
     class Immediate(val value: Int) : Operand()
+
+    /** Dirección lejana ya resuelta: [segment] es el párrafo donde el cargador puso el segmento de la etiqueta. */
+    class FarPointer(val segment: Int, val offset: Int) : Operand()
 
     /** Con [base] el desplazamiento sale del registro; sin él se usa [offset]. [segment] ya trae DS si el programa no puso prefijo. */
     class Memory(
@@ -86,7 +92,7 @@ internal enum class Op {
     PUSH, POP, PUSHF, POPF,
     MOVS, CMPS, SCAS, LODS, STOS,
     CLC, STC, CMC, CLD, STD, CLI, STI,
-    JMP, JCC, LOOP, LOOPE, LOOPNE, JCXZ, CALL, RET,
+    JMP, JCC, LOOP, LOOPE, LOOPNE, JCXZ, CALL, RET, RETF,
     INT, INTO, IRET,
     NOP, HLT, WAIT, ESC
 }
@@ -123,17 +129,39 @@ internal class Instruction(
 internal class DataBlock(val offset: Int, val bytes: ByteArray)
 
 /**
- * Resultado de leer un archivo .ASM: las instrucciones indexadas por
- * su dirección, los bloques de datos (DB/DW) que hay que copiar a
- * memoria y el punto de entrada. Las instrucciones NO viven en la
- * memoria de la máquina (no hay bytes que poner ahí todavía); un salto
- * a una dirección sin instrucción se detecta en [instructionAt].
+ * Un segmento ya colocado en memoria: [base] es su dirección de segmento (en
+ * párrafos de 16 bytes) y [size] cuánto mide. Las instrucciones NO viven en la
+ * memoria de la máquina (no hay bytes que poner ahí todavía), así que cada
+ * segmento las guarda por desplazamiento; los datos (DB/DW/DD) sí se copian.
+ * Un .COM tiene un solo segmento, el mismo del PSP.
  */
-internal class ProgramImage(
-    val entryOffset: Int,
-    val endOffset: Int,
+internal class ImageSegment(
+    val name: String,
+    val base: Int,
+    val size: Int,
+    val isStack: Boolean,
     val dataBlocks: List<DataBlock>,
     private val instructions: Map<Int, Instruction>
 ) {
     fun instructionAt(offset: Int): Instruction? = instructions[offset]
+}
+
+/**
+ * Resultado de leer un archivo .ASM: los segmentos con su código y sus datos, el
+ * punto de entrada (CS:IP) y dónde arranca la pila (SS:SP). Para un .COM la
+ * pila es la del propio segmento (SP = FFFEh); para un .EXE, la del segmento
+ * declarado con STACK.
+ */
+internal class ProgramImage(
+    val isExe: Boolean,
+    val segments: List<ImageSegment>,
+    val entrySegment: Int,
+    val entryOffset: Int,
+    val stackSegment: Int,
+    val stackPointer: Int
+) {
+    /** Los segmentos de tamaño cero comparten dirección con el siguiente: gana el más grande, que es el que tiene el código. */
+    private val byBase: Map<Int, ImageSegment> = segments.sortedBy { it.size }.associateBy { it.base }
+
+    fun instructionAt(segment: Int, offset: Int): Instruction? = byBase[segment]?.instructionAt(offset)
 }
