@@ -8,9 +8,9 @@ import com.keylerperales07.projectmountains.resimdos.runtime.ResumableProgram
 
 /**
  * Un archivo con FILETYPE=ASM ejecutado como programa: lee el texto,
- * prepara la máquina como lo haría DOS con un .COM y corre
- * instrucción por instrucción hasta que el programa termine o necesite
- * una tecla.
+ * lo carga como lo haría DOS con un .COM o un .EXE (según la extensión
+ * del archivo) y corre instrucción por instrucción hasta que el programa
+ * termine o necesite una tecla.
  *
  * Es reanudable: cuando una interrupción de teclado no tiene entrada,
  * [advance] guarda todo el estado (la máquina, la imagen del programa
@@ -18,10 +18,6 @@ import com.keylerperales07.projectmountains.resimdos.runtime.ResumableProgram
  * y la consola vuelve a llamarlo cuando el usuario envía una línea. La
  * máquina no necesita "congelarse" de ninguna forma especial: su estado
  * completo ya es solo datos (registros, banderas, memoria e IP).
- *
- * Por ahora solo existe el modelo .COM; los .EXE (varios segmentos,
- * PSP completo, pila declarada) llegan en el Paso 6, y entonces la
- * carga de [loadCom] pasa a un ImageLoader propio.
  */
 internal class AsmProgram(
     private val sourceText: String,
@@ -62,8 +58,8 @@ internal class AsmProgram(
         // consola de salida se crea aparte y se entrega a LiveProgram después.
         var console: ConsoleOutput? = live?.console
         try {
-            if (format != ProgramFormat.COM) {
-                throw AsmException("Only .COM programs are supported yet")
+            if (format != ProgramFormat.COM && format != ProgramFormat.EXE) {
+                throw AsmException("Only .COM and .EXE programs are supported")
             }
 
             val current = live ?: load(context).also { live = it }
@@ -81,12 +77,14 @@ internal class AsmProgram(
     }
 
     private fun load(context: ProcessContext): LiveProgram {
-        val image = AsmParser { name -> readInclude(context, name) }.parse(sourceText)
+        val parser = AsmParser(format == ProgramFormat.EXE, ImageLoader.PSP_SEGMENT) { name -> readInclude(context, name) }
+        val image = parser.parse(sourceText)
+
         val machine = Machine()
-        loadCom(machine, image)
+        val files = FcbService(machine, context, ImageLoader.PSP_SEGMENT)
+        ImageLoader(machine, context, files).load(image)
 
         val console = ConsoleOutput(context)
-        val files = FcbService(machine, context, COM_SEGMENT)
         val interrupts = InterruptHandler(machine, console, context.keyboard, files, context.shellContext.clock)
         return LiveProgram(image, machine, InstructionExecutor(machine, interrupts), console, files)
     }
@@ -99,48 +97,11 @@ internal class AsmProgram(
         null
     }
 
-    /**
-     * Deja la máquina como la deja DOS al cargar un .COM: los cuatro
-     * segmentos iguales, IP = 100h, pila al final del segmento, y el
-     * PSP al inicio con el INT 20h (CD 20) que usa la terminación clásica.
-     * Los datos (DB/DW) se copian a memoria; las instrucciones no, porque
-     * todavía no hay bytes que ponerles (ver ProgramImage).
-     */
-    private fun loadCom(machine: Machine, image: ProgramImage) {
-        for (segmentRegister in listOf(RegisterName.CS, RegisterName.DS, RegisterName.ES, RegisterName.SS)) {
-            machine.writeRegister(segmentRegister, COM_SEGMENT)
-        }
-        // Tabla de vectores en 0000:0000: las interrupciones que atiende el simulador apuntan
-        // al segmento "de ROM", con su número como desplazamiento. Un programa puede
-        // reemplazarlas (función 25h) y devolverlas copiando de nuevo el vector original.
-        for (number in HOST_INTERRUPTS) {
-            machine.writeWord(0, number * 4, number)
-            machine.writeWord(0, number * 4 + 2, Machine.HOST_SEGMENT)
-        }
-
-        machine.ip = image.entryOffset
-        machine.writeRegister(RegisterName.SP, 0xFFFE)
-        machine.flags = Machine.IF
-
-        // DOS deja en la cima de la pila la palabra 0000h: un RET desde el nivel principal
-        // salta a CS:0000, donde está el INT 20h del PSP, y el programa termina (la forma
-        // clásica de acabar un .COM sin llamar a ninguna interrupción).
-        machine.writeWord(COM_SEGMENT, 0xFFFE, PSP_EXIT_OFFSET)
-
-        machine.writeByte(COM_SEGMENT, 0, 0xCD)
-        machine.writeByte(COM_SEGMENT, 1, 0x20)
-
-        for (block in image.dataBlocks) {
-            block.bytes.forEachIndexed { index, byte ->
-                machine.writeByte(COM_SEGMENT, block.offset + index, byte.toInt() and 0xFF)
-            }
-        }
-    }
-
     /** Corre hasta que el programa termine o una interrupción necesite el teclado. */
     private fun runUntilPause(current: LiveProgram): ProgramStep {
+        val machine = current.machine
         var steps = 0L
-        var lastLine: Int? = null
+        var lastLine = 0
 
         while (true) {
             // La consola corre cada tramo en el hilo principal: sin este tope, un JMP a sí
@@ -150,19 +111,23 @@ internal class AsmProgram(
             // máquina corra fuera del hilo principal.
             if (++steps > MAX_STEPS) throw AsmException("Program exceeded the step limit", lastLine)
 
-            // Las instrucciones no están en memoria, así que el INT 20h de PSP:0000 hay que
-            // reconocerlo por la dirección: llegar a IP = 0 equivale a ejecutarlo.
-            if (current.machine.ip == PSP_EXIT_OFFSET) return finishProgram(current)
+            val segment = machine.readRegister(RegisterName.CS)
 
-            val instruction = current.image.instructionAt(current.machine.ip) ?: throw AsmException(
-                "No instruction at %04X:%04X".format(
-                    current.machine.readRegister(RegisterName.CS),
-                    current.machine.ip
+            // Las instrucciones no están en memoria, así que el INT 20h del PSP hay que
+            // reconocerlo por la dirección: llegar a PSP:0000 (con un RET en un .COM o un
+            // RETF en un .EXE) equivale a ejecutarlo.
+            if (segment == ImageLoader.PSP_SEGMENT && machine.ip == PSP_EXIT_OFFSET) return finishProgram(current)
+
+            val flow = if (segment == Machine.HOST_SEGMENT) {
+                // Un programa encadenó a un vector sin reemplazar: el servicio lo atiende el simulador.
+                current.executor.runService(lastLine)
+            } else {
+                val instruction = current.image.instructionAt(segment, machine.ip) ?: throw AsmException(
+                    "No instruction at %04X:%04X".format(segment, machine.ip)
                 )
-            )
-            lastLine = instruction.line
-
-            val flow = current.executor.execute(instruction)
+                lastLine = instruction.line
+                current.executor.execute(instruction)
+            }
             // Cada vuelta de un REP cuenta como un paso más; ver InstructionExecutor.extraWork.
             steps += current.executor.takeExtraWork()
 
@@ -186,14 +151,8 @@ internal class AsmProgram(
     }
 
     companion object {
-        /** Las interrupciones con servicio propio: división (0), paso a paso (1), punto de interrupción (3), INTO (4), terminar (20h), DOS (21h), disco (25h, 26h) y residente (27h). */
-        private val HOST_INTERRUPTS = listOf(0x00, 0x01, 0x03, 0x04, 0x20, 0x21, 0x25, 0x26, 0x27)
-
         /** Desplazamiento del PSP donde están los bytes CD 20 (INT 20h). */
         const val PSP_EXIT_OFFSET = 0
-
-        /** Segmento donde se carga un .COM; con ORG 100h el programa queda en la dirección lineal 1100h. */
-        const val COM_SEGMENT = 0x0100
 
         const val MAX_STEPS = 5_000_000L
     }
