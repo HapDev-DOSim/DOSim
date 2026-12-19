@@ -1,40 +1,16 @@
 package com.keylerperales07.projectmountains.resimdos.runtime.asm
 
+import com.keylerperales07.projectmountains.resimdos.runtime.Cp437
 import java.io.ByteArrayOutputStream
 
-/**
- * Lee el texto de un programa ASM y lo convierte en una [ProgramImage].
- *
- * Trabaja en dos pasadas, como un ensamblador de la época:
- *  1. Recorre las líneas, separa etiqueta / mnemónico / operandos, va
- *     contando posiciones y anota dónde cae cada etiqueta. Aquí solo se
- *     pueden evaluar ORG y EQU, porque exigen valores ya conocidos.
- *  2. Con todas las etiquetas ya anotadas, evalúa cada operando. Por eso
- *     un salto hacia adelante (JMP fin ... fin:) funciona.
- *
- * Convención de operandos (la de la especificación, no la de MASM): un
- * nombre suelto vale su dirección o su constante, y solo los corchetes
- * indican memoria. Es decir, MOV DX, mensaje carga la dirección de
- * mensaje, y MOV AL, [valor] lee el byte que hay allí.
- *
- * Una instancia sirve para un solo archivo; guarda el estado de esa lectura.
- */
 internal class AsmParser(
-    /** La extensión del archivo decide el modelo de memoria: .EXE (varios segmentos) o .COM (uno solo). */
+
     private val isExe: Boolean,
 
-    /** Segmento del PSP. Un .COM se carga justo ahí; los segmentos de un .EXE van 16 párrafos después. */
     private val loadSegment: Int,
 
-    /** Entrega el texto de un archivo para INCLUDE, o null si no existe. El parser no sabe de discos. */
     private val includeLoader: (String) -> String? = { null }
 ) {
-
-    /**
-     * Un segmento mientras se lee el archivo. [counter] es su contador de posiciones; [base] se
-     * asigna al colocar todos los segmentos, cuando ya se sabe cuánto mide cada uno. Un .COM tiene
-     * uno solo, sin nombre mientras el programa no lo declare con SEGMENT.
-     */
     private class SegmentBuilder(var name: String, val index: Int, val isStack: Boolean, var counter: Int) {
         var base = 0
     }
@@ -54,11 +30,9 @@ internal class AsmParser(
         class Value(val expr: Expr) : DataElement()
         object Blank : DataElement()
 
-        /** "n DUP (...)": el contenido entre paréntesis repetido [count] veces. */
         class Repeat(val count: Int, val elements: List<DataElement>) : DataElement()
     }
 
-    /** [unit] es lo que mide cada valor: 1 byte (DB), 2 (DW) o 4 (DD). */
     private class PendingData(
         val line: Int,
         val source: String?,
@@ -70,7 +44,6 @@ internal class AsmParser(
 
     private class Macro(val params: List<String>, val locals: List<String>, val body: List<String>)
 
-    /** Una macro mientras se lee su cuerpo, entre "nombre MACRO" y ENDM. */
     private class MacroBuilder(val name: String, val params: List<String>, val startLine: Int) {
         val locals = mutableListOf<String>()
         val body = mutableListOf<String>()
@@ -78,10 +51,8 @@ internal class AsmParser(
 
     private val symbols = mutableMapOf<String, Int>()
 
-    /** En qué segmento está cada etiqueta (por índice). Las constantes de EQU no aparecen aquí. */
     private val symbolSegments = mutableMapOf<String, Int>()
 
-    /** Etiquetas de procedimientos declarados PROC FAR: se llaman siempre como lejanos. */
     private val farProcedures = mutableSetOf<String>()
 
     private val pendingCode = mutableListOf<PendingCode>()
@@ -90,15 +61,12 @@ internal class AsmParser(
 
     private val segmentList = mutableListOf<SegmentBuilder>()
 
-    /** El segmento abierto. En un .COM siempre hay uno (el implícito); en un .EXE, solo entre SEGMENT y ENDS. */
     private var openSegment: SegmentBuilder? = null
     private var segmentOpenLine = 0
 
-    /** Un .COM puede envolver su código en un SEGMENT/ENDS (la plantilla clásica de MASM): se recuerda el nombre. */
     private var comSegmentDeclared = false
     private var comSegmentOpen = false
 
-    /** Nombres de segmentos usados en ASSUME: se comprueban al final, cuando ya existen todos. */
     private val assumptions = mutableListOf<Triple<String, Int, String?>>()
 
     private var ended = false
@@ -106,7 +74,6 @@ internal class AsmParser(
     private var endLine = 0
     private var endSource: String? = null
 
-    /** Verdadero cuando ya se colocaron los segmentos: solo entonces un nombre de segmento tiene valor. */
     private var layoutDone = false
 
     init {
@@ -116,7 +83,6 @@ internal class AsmParser(
         }
     }
 
-    /** Contador de posiciones del segmento abierto (0 fuera de uno, donde solo se admiten constantes). */
     private var counter: Int
         get() = openSegment?.counter ?: 0
         set(value) {
@@ -127,13 +93,10 @@ internal class AsmParser(
     private var macroBuilder: MacroBuilder? = null
     private var expansionDepth = 0
 
-    /** Cuántas macros se han expandido: da un número distinto a las etiquetas LOCAL de cada expansión. */
     private var expansionCount = 0
 
-    /** Procedimientos abiertos con PROC y todavía sin ENDP: nombre y línea. */
     private val openProcedures = mutableListOf<Triple<String, Int, Boolean>>()
 
-    /** Archivo que se está leyendo: null es el principal; otro nombre, un INCLUDE. */
     private var currentSource: String? = null
     private var includeDepth = 0
 
@@ -146,23 +109,15 @@ internal class AsmParser(
         return resolve()
     }
 
-    /**
-     * Lee un archivo de texto: el principal ([name] null) o uno traído con
-     * INCLUDE. Un error de un archivo incluido se marca con su nombre, para
-     * no confundir su número de línea con uno del principal.
-     */
     private fun readSource(source: String, name: String?) {
         val outer = currentSource
         currentSource = name
         try {
             for ((index, rawLine) in source.split('\n').withIndex()) {
-                // END termina el ensamblado: lo que siga en el archivo no se lee.
                 if (ended) break
                 val text = removeComment(rawLine.trimEnd('\r')).trim()
                 if (text.isEmpty()) continue
-                // La línea 1 solo anuncia el tipo; el cargador ya la leyó. Se salta SIN
-                // quitarla del texto para que los números de línea de los errores
-                // coincidan con los del archivo.
+
                 if (index == 0 && text.replace(" ", "").uppercase() == "FILETYPE=ASM") continue
                 readLine(text, index + 1)
             }
@@ -174,10 +129,7 @@ internal class AsmParser(
         }
     }
 
-    // ---------------------------------------------------------------- primera pasada
-
     private fun readLine(text: String, line: Int) {
-        // Entre "nombre MACRO" y ENDM las líneas no se ejecutan ni se validan: se guardan.
         if (macroBuilder != null) {
             collectMacroLine(text, line)
             return
@@ -193,8 +145,6 @@ internal class AsmParser(
             label = first
             rest = rest.substring(firstEnd + 1).trim()
         } else if (!isKnownWord(first)) {
-            // Etiqueta sin dos puntos (msg DB '...'): solo es válida si después viene
-            // una instrucción o directiva; si no, la palabra es un mnemónico mal escrito.
             val afterFirst = rest.substring(first.length).trim()
             val second = afterFirst.takeWhile { !it.isWhitespace() }
             if (!isKnownWord(second)) throw AsmException("Unknown instruction", line)
@@ -219,12 +169,11 @@ internal class AsmParser(
                 define(label, evaluate(parseExpression(operandText, line), counter, line), line)
             }
             "ORG" -> {
-                // En un .EXE cada segmento empieza en 0 y lo coloca el cargador: no hay dirección de carga que declarar.
                 if (isExe || label != null || originDeclared || pendingCode.isNotEmpty() || pendingData.isNotEmpty()) {
                     throw AsmException("Syntax error", line)
                 }
                 val value = evaluate(parseExpression(operandText, line), counter, line)
-                // Un .COM siempre carga en 100h: el cargador arranca con IP = 100h.
+
                 if (value != COM_ORIGIN) throw AsmException("Invalid operand", line)
                 originDeclared = true
             }
@@ -241,7 +190,7 @@ internal class AsmParser(
                 if (label == null) throw AsmException("Syntax error", line)
                 startMacro(label, operandText, line)
             }
-            // Un ENDM que llega aquí no tiene MACRO que cerrar.
+
             "ENDM" -> throw AsmException("Syntax error", line)
             "PROC" -> {
                 if (label == null) throw AsmException("Syntax error", line)
@@ -277,7 +226,7 @@ internal class AsmParser(
                 val prefix = OpcodeTable.repeatPrefix(mnemonic)
                 when {
                     macro != null -> expandMacro(macro, operandText, line)
-                    // LOCK solo bloquea el bus en un multiprocesador: aquí no cambia nada.
+
                     mnemonic == "LOCK" -> readPrefixed(operandText, line, RepeatPrefix.NONE)
                     prefix != null -> readPrefixed(operandText, line, prefix)
                     else -> readInstruction(mnemonic, operandText, line, RepeatPrefix.NONE)
@@ -286,14 +235,11 @@ internal class AsmParser(
         }
     }
 
-    /** REP MOVSB, LOCK XCHG...: el prefijo y la instrucción van en la misma línea. */
     private fun readPrefixed(text: String, line: Int, repeat: RepeatPrefix) {
         val inner = text.takeWhile { !it.isWhitespace() }
         if (inner.isEmpty()) throw AsmException("Syntax error", line)
         readInstruction(inner.uppercase(), text.substring(inner.length).trim(), line, repeat)
     }
-
-    // ---------------------------------------------------------------- macros e INCLUDE
 
     private fun startMacro(name: String, parameterText: String, line: Int) {
         val key = name.uppercase()
@@ -319,7 +265,7 @@ internal class AsmParser(
                 macros[builder.name] = Macro(builder.params, builder.locals.toList(), builder.body.toList())
                 macroBuilder = null
             }
-            // LOCAL declara etiquetas que cada expansión renombra, para que dos llamadas no choquen.
+
             word == "LOCAL" -> {
                 val names = splitList(rest, line)
                 if (names.any { !LABEL_PATTERN.matches(it) }) throw AsmException("Syntax error", line)
@@ -330,11 +276,6 @@ internal class AsmParser(
         }
     }
 
-    /**
-     * Sustituye cada parámetro por su argumento (texto tal cual, sin evaluar)
-     * y lee las líneas resultantes como si estuvieran escritas en el lugar de
-     * la llamada. Los errores citan la línea de la llamada.
-     */
     private fun expandMacro(macro: Macro, argumentText: String, line: Int) {
         val arguments = if (argumentText.isEmpty()) emptyList() else splitList(argumentText, line)
         if (arguments.size > macro.params.size) throw AsmException("Invalid operand", line)
@@ -343,7 +284,8 @@ internal class AsmParser(
         expansionCount++
         val values = HashMap<String, String>()
         for ((index, name) in macro.params.withIndex()) values[name.uppercase()] = arguments.getOrElse(index) { "" }
-        for (name in macro.locals) values[name.uppercase()] = "@@${expansionCount}_$name"
+        // LOCAL: una etiqueta distinta por cada expansión
+        for (name in macro.locals) values[name.uppercase()] = "@@" + expansionCount + "_" + name
 
         expansionDepth++
         for (bodyLine in macro.body) {
@@ -353,7 +295,6 @@ internal class AsmParser(
         expansionDepth--
     }
 
-    /** Reemplaza palabras completas fuera de comillas; los números (0Ah, 10) se copian enteros para no tocar un "Ah" dentro de un hexadecimal. */
     private fun substitute(text: String, values: Map<String, String>): String {
         val out = StringBuilder()
         var quote: Char? = null
@@ -393,19 +334,18 @@ internal class AsmParser(
     private fun readInstruction(mnemonic: String, operandText: String, line: Int, repeat: RepeatPrefix) {
         val written = OpcodeTable.find(mnemonic)
         if (written == null) {
-            // Distinguir "no existe" de "existe en el 8086 pero aún no toca" ayuda a
-            // saber si el error es del programa o del avance del roadmap.
             if (OpcodeTable.isPending(mnemonic)) throw AsmException("Not supported yet", line)
             throw AsmException("Unknown instruction", line)
         }
-        // Dentro de un PROC FAR, MASM ensambla RET como RETF: así terminan casi todos los .EXE.
+
+        // RET dentro de un PROC FAR es RETF, como en MASM
         val entry = if (written.op == Op.RET && openProcedures.lastOrNull()?.third == true) {
             checkNotNull(OpcodeTable.find("RETF"))
         } else {
             written
         }
         val segment = currentSegment(line)
-        // REP delante de algo que no es una instrucción de cadena (REP NOP) no tiene sentido.
+
         if (repeat != RepeatPrefix.NONE && !entry.acceptsRepeat) throw AsmException("Syntax error", line)
 
         val operands = if (operandText.isEmpty()) {
@@ -431,13 +371,13 @@ internal class AsmParser(
 
         val quoted = readQuoted(piece)
         if (quoted != null && unit == 1) {
-            if (quoted.isEmpty() || quoted.any { it.code > 0xFF }) throw AsmException("Invalid operand", line)
+            if (quoted.isEmpty() || quoted.any { Cp437.encode(it) == null }) throw AsmException("Invalid operand", line)
             return DataElement.Text(quoted)
         }
 
         val duplicate = if (quoted == null) DUP_PATTERN.matchEntire(piece) else null
         if (duplicate != null) {
-            // El número de repeticiones tiene que conocerse ya: de él depende cuánto mide el dato.
+            // el DUP necesita su contador ya conocido: de él depende el tamaño
             val count = evaluate(parseExpression(duplicate.groupValues[1], line), counter, line)
             if (count < 0) throw AsmException("Invalid operand", line)
             val inner = splitList(duplicate.groupValues[2], line).map { readDataElement(it, unit, line) }
@@ -446,7 +386,6 @@ internal class AsmParser(
         return DataElement.Value(parseExpression(piece, line))
     }
 
-    /** Bytes que ocupa un elemento. Los DUP se recortan a un tope: basta con saber que ya no caben. */
     private fun sizeOf(element: DataElement, unit: Int): Long = when (element) {
         is DataElement.Text -> element.chars.length.toLong()
         is DataElement.Repeat -> minOf(element.count.toLong() * sizeOfAll(element.elements, unit), SIZE_CAP)
@@ -457,7 +396,6 @@ internal class AsmParser(
         elements.fold(0L) { total, element -> total + sizeOf(element, unit) }
 
     private fun advance(bytes: Long, line: Int) {
-        // Un .COM deja el final del segmento para la pila; un segmento de .EXE puede llenar los 64 KB.
         val limit = if (isExe) 0x10000 else MAX_END_OFFSET
         if (counter + bytes > limit) throw AsmException("Program too large", line)
         counter += bytes.toInt()
@@ -471,20 +409,15 @@ internal class AsmParser(
         symbols[key] = value
     }
 
-    /** Una etiqueta vale la posición actual y recuerda en qué segmento está (hace falta para los saltos lejanos). */
     private fun defineLabel(name: String, line: Int) {
         val segment = currentSegment(line)
         define(name, segment.counter, line)
         symbolSegments[name.uppercase()] = segment.index
     }
 
-    /** El código y los datos de un .EXE solo caben dentro de un SEGMENT; fuera de uno solo van constantes (EQU) y macros. */
     private fun currentSegment(line: Int): SegmentBuilder =
         openSegment ?: throw AsmException("Statement outside of segment", line)
 
-    // ---------------------------------------------------------------- segmentos
-
-    /** "nombre SEGMENT [STACK] [PARA|BYTE|WORD|PAGE|PUBLIC] ['CLASE']": los atributos de alineación y clase se aceptan y se ignoran, porque el cargador siempre alinea a párrafo. */
     private fun openSegmentDirective(label: String?, attributes: String, line: Int) {
         if (label == null) throw AsmException("Syntax error", line)
         var stack = false
@@ -499,7 +432,6 @@ internal class AsmParser(
         val key = label.uppercase()
 
         if (!isExe) {
-            // En un .COM el segmento es uno solo: SEGMENT/ENDS solo lo envuelven, como en la plantilla clásica de MASM.
             if (comSegmentDeclared || stack) throw AsmException("Segments not allowed in COM", line)
             if (symbols.containsKey(key) || macros.containsKey(key)) throw AsmException("Duplicate symbol", line)
             comSegmentDeclared = true
@@ -512,7 +444,6 @@ internal class AsmParser(
         if (openSegment != null) throw AsmException("Syntax error", line)
         val existing = segmentList.firstOrNull { it.name.uppercase() == key }
         if (existing != null) {
-            // Reabrir un segmento sigue donde quedó: así un mismo segmento puede escribirse en trozos.
             openSegment = existing
         } else {
             if (symbols.containsKey(key) || macros.containsKey(key)) throw AsmException("Duplicate symbol", line)
@@ -536,11 +467,6 @@ internal class AsmParser(
         openSegment = null
     }
 
-    /**
-     * "ASSUME CS:CODIGO, DS:DATOS": en MASM le dice al ensamblador qué segmento cree que hay en
-     * cada registro. Aquí se comprueba que los nombres existan y nada más: la dirección de
-     * una variable siempre se toma con el DS que tenga el programa al ejecutarla.
-     */
     private fun readAssume(text: String, line: Int) {
         if (text.isEmpty()) throw AsmException("Syntax error", line)
         for (piece in splitList(text, line)) {
@@ -566,8 +492,6 @@ internal class AsmParser(
             OpcodeTable.isPending(key) || OpcodeTable.repeatPrefix(key) != null
     }
 
-    // ---------------------------------------------------------------- segunda pasada
-
     private fun resolve(): ProgramImage {
         layoutSegments()
         for ((target, line, source) in assumptions) {
@@ -592,18 +516,13 @@ internal class AsmParser(
         val (entrySegment, entryOffset) = resolveEntry()
         return if (isExe) {
             val stack = segmentList.firstOrNull { it.isStack } ?: throw AsmException("No stack segment")
-            // La pila crece hacia abajo desde el final del segmento: SP arranca en su tamaño.
+
             ProgramImage(true, segments, entrySegment, entryOffset, stack.base, stack.counter and 0xFFFF)
         } else {
             ProgramImage(false, segments, entrySegment, entryOffset, entrySegment, 0xFFFE)
         }
     }
 
-    /**
-     * Coloca los segmentos como lo hace el cargador de DOS: en el orden en que se declararon,
-     * cada uno en el párrafo siguiente al fin del anterior. Hasta que esto ocurre, el nombre
-     * de un segmento no tiene valor, y por eso un EQU o un DUP no pueden usarlo.
-     */
     private fun layoutSegments() {
         var next = if (isExe) loadSegment + ImageLoader.PSP_PARAGRAPHS else loadSegment
         for (segment in segmentList) {
@@ -614,7 +533,6 @@ internal class AsmParser(
         layoutDone = true
     }
 
-    /** El punto de entrada: la etiqueta de END (obligatoria en un .EXE) o, en un .COM, el comienzo del programa. */
     private fun resolveEntry(): Pair<Int, Int> {
         val label = endLabel
         if (!isExe) {
@@ -631,13 +549,11 @@ internal class AsmParser(
         return segmentList[index].base to offset
     }
 
-    /** Valor de un nombre de segmento: su dirección de segmento. Solo existe después de colocarlos. */
     private fun segmentBase(key: String): Int? {
         if (!layoutDone) return null
         return segmentList.firstOrNull { it.name.isNotEmpty() && it.name.uppercase() == key }?.base
     }
 
-    /** En la segunda pasada un error ya no sabe de qué archivo venía la línea: se le agrega aquí. */
     private fun <T> attributing(source: String?, block: () -> T): T {
         try {
             return block()
@@ -676,7 +592,7 @@ internal class AsmParser(
     private fun writeElements(item: PendingData, elements: List<DataElement>, buffer: ByteArrayOutputStream) {
         for (element in elements) {
             when (element) {
-                is DataElement.Text -> element.chars.forEach { buffer.write(it.code) }
+                is DataElement.Text -> element.chars.forEach { buffer.write(Cp437.encode(it) ?: 0x3F) }
                 is DataElement.Blank -> repeat(item.unit) { buffer.write(0) }
                 is DataElement.Repeat -> repeat(element.count) { writeElements(item, element.elements, buffer) }
                 is DataElement.Value -> {
@@ -687,7 +603,7 @@ internal class AsmParser(
                         else -> Int.MIN_VALUE..Int.MAX_VALUE
                     }
                     if (value !in allowed) throw AsmException("Invalid operand", item.line)
-                    // Primero el byte bajo: así se guardan las palabras y dobles palabras en el 8086.
+
                     for (i in 0 until item.unit) buffer.write((value shr (8 * i)) and 0xFF)
                 }
             }
@@ -715,9 +631,8 @@ internal class AsmParser(
                 val name = (raw.expr as? Expr.Symbol)?.name
                 val isBranch = item.entry.form == OperandForm.BRANCH || item.entry.form == OperandForm.JUMP_LABEL
                 if (name != null && isBranch && symbolSegments.containsKey(name)) {
-                    // Un procedimiento FAR se llama siempre como lejano, esté donde esté.
                     if (item.entry.form == OperandForm.BRANCH && name in farProcedures) return farPointerOf(raw.expr, line)
-                    // Un salto cercano no puede cambiar de segmento: para eso están JMP FAR y CALL FAR.
+
                     if (symbolSegments[name] != item.segmentIndex) throw AsmException("Target in another segment", line)
                 }
                 Operand.Immediate(evaluate(raw.expr, item.address, line))
@@ -725,7 +640,6 @@ internal class AsmParser(
         }
     }
 
-    /** JMP FAR etiqueta: el segmento es donde el cargador puso la etiqueta y el desplazamiento, su posición dentro de él. */
     private fun farPointerOf(expr: Expr, line: Int): Operand.FarPointer {
         val name = (expr as? Expr.Symbol)?.name ?: throw AsmException("Invalid operand", line)
         val offset = symbols[name] ?: throw AsmException("Undefined symbol", line)
@@ -733,19 +647,14 @@ internal class AsmParser(
         return Operand.FarPointer(segmentList[index].base, offset)
     }
 
-    // ---------------------------------------------------------------- lectura de operandos
-
     private fun readOperand(text: String, line: Int): RawOperand {
         var body = text.trim()
         var width: Int? = null
         var segment: RegisterName? = null
         var far = false
 
-        // SHORT y NEAR orientan al ensamblador en saltos reales; aquí no cambian nada.
         JUMP_HINT.find(body)?.let { body = body.substring(it.value.length).trim() }
 
-        // FAR (o FAR PTR) pide un salto o llamada lejanos: sobre una etiqueta, a otro segmento;
-        // sobre memoria, a una doble palabra con el desplazamiento y el segmento.
         FAR_HINT.find(body)?.let {
             far = true
             body = body.substring(it.value.length).trim()
@@ -770,7 +679,7 @@ internal class AsmParser(
             if (!body.endsWith("]")) throw AsmException("Syntax error", line)
             return readMemory(body.substring(1, body.length - 1).trim(), if (far) 32 else width, segment, line)
         }
-        // BYTE/WORD/DWORD PTR y los prefijos de segmento solo tienen sentido sobre memoria.
+
         if (width != null || segment != null) throw AsmException("Invalid operand", line)
 
         RegisterName.fromText(body)?.let {
@@ -793,7 +702,6 @@ internal class AsmParser(
             return RawOperand.Memory(null, parseExpression(inner, line), width, segment)
         }
 
-        // v0.4 solo admite [BX], [SI] y [DI]; sumas con desplazamiento o BP quedan fuera.
         val only = registersInside.singleOrNull()
         if (only == null || inner.uppercase() != only || only !in INDIRECT_BASES) {
             throw AsmException("Invalid operand", line)
@@ -803,9 +711,6 @@ internal class AsmParser(
 
     private fun parseExpression(text: String, line: Int): Expr = ExprReader(text, line).readAll()
 
-    // ---------------------------------------------------------------- utilidades de texto
-
-    /** Quita el comentario (desde ";") sin cortar un ";" que esté dentro de una cadena. */
     private fun removeComment(text: String): String {
         var quote: Char? = null
         for ((i, ch) in text.withIndex()) {
@@ -820,7 +725,6 @@ internal class AsmParser(
         return text
     }
 
-    /** Parte "a, b, c" en piezas, sin romper comas dentro de comillas, corchetes o paréntesis. */
     private fun splitList(text: String, line: Int): List<String> {
         val pieces = mutableListOf<String>()
         val current = StringBuilder()
@@ -853,7 +757,6 @@ internal class AsmParser(
         return pieces
     }
 
-    /** Si todo el texto es UNA cadena entre comillas ('Hola' o "Hola"), devuelve su contenido; si no, null. Una comilla doble dentro ('It''s') cuenta como una. */
     private fun readQuoted(text: String): String? {
         if (text.length < 2) return null
         val quote = text[0]
@@ -878,10 +781,8 @@ internal class AsmParser(
     }
 
     companion object {
-        /** Dirección de carga de un .COM. */
         const val COM_ORIGIN = 0x100
 
-        /** Hasta aquí puede crecer el programa; el resto del segmento queda para la pila (SP arranca en FFFEh). */
         const val MAX_END_OFFSET = 0xFF00
 
         private val DIRECTIVES = setOf(
@@ -889,13 +790,11 @@ internal class AsmParser(
             "SEGMENT", "ENDS", "ASSUME", "END"
         )
 
-        /** Atributos de SEGMENT que se aceptan y se ignoran. */
         private val SEGMENT_ATTRIBUTES = setOf("PARA", "BYTE", "WORD", "PAGE", "PUBLIC", "PRIVATE")
 
         private const val MAX_MACRO_DEPTH = 16
         private const val MAX_INCLUDE_DEPTH = 8
 
-        /** Tope para el tamaño de un DUP: un poco más que lo que cabe en el segmento, para que el error sea "Program too large". */
         private const val SIZE_CAP = MAX_END_OFFSET + 1L
 
         private val INDIRECT_BASES = setOf("BX", "SI", "DI")
@@ -911,13 +810,7 @@ internal class AsmParser(
     }
 }
 
-/**
- * Lee una expresión aritmética de operando: números (10, 0Ah, 'A'),
- * símbolos, $, OFFSET nombre, paréntesis y los operadores + - * /.
- * Los símbolos quedan sin valor (se resuelven en la segunda pasada).
- */
 private class ExprReader(private val text: String, private val line: Int) {
-
     private var pos = 0
 
     fun readAll(): Expr {
@@ -975,9 +868,9 @@ private class ExprReader(private val text: String, private val line: Int) {
 
     private fun readNumber(): Expr {
         val word = readWord().uppercase()
-        // Sufijo h = hexadecimal (0Ah, 100h); sin sufijo = decimal. El 0 inicial de 0Ah es parte del número.
+
         val value = if (word.endsWith("H")) word.dropLast(1).toLongOrNull(16) else word.toLongOrNull()
-        // Hasta 32 bits sin signo (un DD como 0FFFFFFFFh); el valor se guarda como Int con su mismo patrón de bits.
+
         if (value == null || value !in 0L..0xFFFFFFFFL) throw AsmException("Syntax error", line)
         return Expr.Literal(value.toInt())
     }
@@ -992,7 +885,7 @@ private class ExprReader(private val text: String, private val line: Int) {
             }
             return Expr.Symbol(target)
         }
-        // Un registro dentro de una suma (BX+1) no es una expresión de constantes.
+
         if (RegisterName.fromText(upper) != null) throw AsmException("Invalid operand", line)
         return Expr.Symbol(upper)
     }
@@ -1012,9 +905,10 @@ private class ExprReader(private val text: String, private val line: Int) {
                 break
             }
         }
-        // Como número solo cabe un carácter; las cadenas largas son cosa de DB.
-        if (content.length != 1 || content[0].code > 0xFF) throw AsmException("Invalid operand", line)
-        return Expr.Literal(content[0].code)
+
+        val code = if (content.length == 1) Cp437.encode(content[0]) else null
+        if (code == null) throw AsmException("Invalid operand", line)
+        return Expr.Literal(code)
     }
 
     private fun readWord(): String {
