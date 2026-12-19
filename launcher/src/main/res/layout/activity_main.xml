@@ -1,11 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-    Layout de DosConsoleActivity. El contenedor exterior es
-    AspectRatioFrameLayout: fuerza que la consola siempre se vea en
-    16:9 (con franjas negras a los lados si el teléfono es más
-    angosto/ancho que eso), pensado para grabar el tráiler con una
-    proporción consistente sin importar el dispositivo.
--->
+<!-- consola y celdas comparten "monitor" porque el contenedor solo escala al primer hijo -->
 <FrameLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
@@ -20,17 +14,48 @@
         android:layout_gravity="center"
         android:background="#000000">
 
-        <com.keylerperales07.projectmountains.launcher.LockedScrollEditText
-            android:id="@+id/consoleView"
+        <FrameLayout
+            android:id="@+id/monitor"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="#000000"
-            android:textColor="#33FF33"
-            android:textSize="14sp"
-            android:gravity="top|start"
-            android:inputType="textMultiLine|textNoSuggestions"
-            android:singleLine="false"
-            android:imeOptions="flagNoExtractUi" />
+            android:background="#000000">
 
+            <com.keylerperales07.projectmountains.launcher.LockedScrollEditText
+                android:id="@+id/consoleView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="#000000"
+                android:textColor="#33FF33"
+                android:textSize="14sp"
+                android:gravity="top|start"
+                android:inputType="textMultiLine|textNoSuggestions"
+                android:singleLine="false"
+                android:imeOptions="flagNoExtractUi" />
+
+            <com.keylerperales07.projectmountains.launcher.TextScreenView
+                android:id="@+id/screenView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+
+        </FrameLayout>
     </com.keylerperales07.projectmountains.launcher.AspectRatioFrameLayout>
+
+    <LinearLayout
+        android:id="@+id/keyStrip"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:orientation="horizontal"
+        android:alpha="0.75"
+        android:visibility="gone">
+
+        <Button android:id="@+id/keyEsc" style="@style/KeyStripButton" android:text="Esc" />
+        <Button android:id="@+id/keyLeft" style="@style/KeyStripButton" android:text="←" />
+        <Button android:id="@+id/keyUp" style="@style/KeyStripButton" android:text="↑" />
+        <Button android:id="@+id/keyDown" style="@style/KeyStripButton" android:text="↓" />
+        <Button android:id="@+id/keyRight" style="@style/KeyStripButton" android:text="→" />
+        <Button android:id="@+id/keyEnter" style="@style/KeyStripButton" android:text="Enter" />
+        <Button android:id="@+id/keyBreak" style="@style/KeyStripButton" android:text="^C" />
+    </LinearLayout>
 </FrameLayout>
