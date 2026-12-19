@@ -15,14 +15,14 @@ class ProcessContext(
 ) {
     private val outputLines = mutableListOf<String>()
 
-    /** Cuántas de [outputLines] ya se le entregaron a la consola con [takeNewLines]. */
     private var deliveredLines = 0
 
-    /** Texto de la línea sin terminar que el programa dejó escrita al detenerse a esperar una tecla. */
     private var prompt = ""
 
-    /** Teclas pendientes: la consola las deposita, el programa las consume. */
     val keyboard = KeyboardBuffer()
+
+    // la pone el programa al tocar el vídeo; entonces la consola pasa a celdas
+    var screen: TextScreen? = null
 
     fun writeLine(line: String) {
         outputLines.add(line)
@@ -30,19 +30,13 @@ class ProcessContext(
 
     fun collectedOutput(): List<String> = outputLines
 
-    /**
-     * Líneas escritas desde la última vez que se pidieron. Un programa
-     * que se detiene a esperar teclas tiene que mostrar lo que ya
-     * imprimió antes de que el usuario escriba; esperar al final, como
-     * hacen los programas síncronos, dejaría la pantalla en blanco.
-     */
+    // lo que el programa imprimió desde la última consulta
     fun takeNewLines(): List<String> {
         val fresh = outputLines.subList(deliveredLines, outputLines.size).toList()
         deliveredLines = outputLines.size
         return fresh
     }
 
-    /** El programa deja aquí lo que imprimió sin salto de línea (su "prompt") antes de esperar una tecla. */
     fun offerPrompt(text: String) {
         prompt = text
     }
