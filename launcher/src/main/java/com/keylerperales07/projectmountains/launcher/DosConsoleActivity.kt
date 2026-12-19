@@ -28,6 +28,7 @@ import com.keylerperales07.projectmountains.resimdos.runtime.ProgramLoader
 import com.keylerperales07.projectmountains.resimdos.runtime.ProgramRegistry
 import com.keylerperales07.projectmountains.resimdos.runtime.ProgramSession
 import com.keylerperales07.projectmountains.resimdos.runtime.RuntimeExecutionException
+import com.keylerperales07.projectmountains.resimdos.runtime.TextScreen
 import com.keylerperales07.projectmountains.resimdos.runtime.shell.CommandInterpreter
 import com.keylerperales07.projectmountains.resimdos.runtime.shell.CommandResult
 import com.keylerperales07.projectmountains.resimdos.runtime.shell.ShellContext
@@ -60,8 +61,13 @@ class DosConsoleActivity : Activity() {
     private var pendingKeyPress = false
     /** Líneas de una salida paginada (DIR /P) que todavía no se mostraron. */
     private val pendingLines = ArrayDeque<String>()
-    /** Programa que se detuvo a esperar teclas; mientras exista, cada línea enviada es entrada para él y no un comando. */
     private var activeSession: ProgramSession? = null
+
+    private lateinit var screenView: TextScreenView
+    private lateinit var keyStrip: View
+    private var screenSession: ProgramSession? = null
+    private var screenDone = false
+    private val screenLines = ArrayList<String>()
     /** Evita que nuestros propios appends disparen el detector de "Enter" del usuario. */
     private var guard = false
 
@@ -175,6 +181,19 @@ class DosConsoleActivity : Activity() {
         // teclee encima de la animación de fecha/hora.
         consoleView.isFocusable = false
         consoleView.isFocusableInTouchMode = false
+
+        screenView = findViewById(R.id.screenView)
+        screenView.setFont(dosTypeface)
+        screenView.onKey = { ascii, scan -> onScreenKey(ascii, scan) }
+        screenView.setOnClickListener { onScreenTap() }
+        keyStrip = findViewById(R.id.keyStrip)
+        wireKey(R.id.keyEsc, 0x1B, 0x01)
+        wireKey(R.id.keyUp, 0, 0x48)
+        wireKey(R.id.keyDown, 0, 0x50)
+        wireKey(R.id.keyLeft, 0, 0x4B)
+        wireKey(R.id.keyRight, 0, 0x4D)
+        wireKey(R.id.keyEnter, 0x0D, 0x1C)
+        findViewById<View>(R.id.keyBreak).setOnClickListener { abortScreen() }
 
         consoleView.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -344,8 +363,7 @@ class DosConsoleActivity : Activity() {
 
             when {
                 result.awaitingClockField != null -> pendingClockField = result.awaitingClockField
-                // Un programa esperando teclas se queda con la línea: el prompt de DOS volverá cuando termine.
-                activeSession != null -> Unit
+                activeSession != null || screenSession != null -> Unit
                 result.awaitingKeyPress -> pendingKeyPress = true
                 else -> printPromptRaw()
             }
@@ -357,14 +375,14 @@ class DosConsoleActivity : Activity() {
         }
     }
 
-    /**
-     * Muestra lo que el programa imprimió hasta ahora. Si quedó esperando
-     * una tecla, lo que dejó escrito sin salto de línea (su prompt) se
-     * pone en una línea nueva y el cursor queda justo después: el usuario
-     * escribe ahí, y esa línea será la entrada del programa.
-     */
     private fun showProgramProgress(session: ProgramSession) {
         session.takeOutput().forEach { appendLineRaw(it) }
+
+        val screen = session.screen
+        if (screen != null) {
+            enterScreen(session, screen)
+            return
+        }
 
         if (session.isWaitingForKey) {
             appendLineRaw(session.takePrompt())
@@ -374,9 +392,77 @@ class DosConsoleActivity : Activity() {
         }
     }
 
-    /** Entrega la línea tecleada al programa que espera y muestra lo que hace después. */
+    private fun wireKey(id: Int, ascii: Int, scan: Int) {
+        findViewById<View>(id).setOnClickListener { onScreenKey(ascii, scan) }
+    }
+
+    private fun enterScreen(session: ProgramSession, screen: TextScreen) {
+        screenSession = session
+        screenDone = !session.isWaitingForKey
+        screenView.screen = screen
+        screenView.endHint = screenDone
+        screenView.visibility = View.VISIBLE
+        consoleView.visibility = View.INVISIBLE
+        keyStrip.visibility = View.VISIBLE
+        screenView.refresh()
+        showKeyboard(screenView)
+    }
+
+    private fun onScreenKey(ascii: Int, scan: Int) {
+        val s = screenSession ?: return
+        if (screenDone) {
+            leaveScreen()
+            return
+        }
+        s.supplyKey(ascii, scan)
+        afterScreenStep(s)
+    }
+
+    private fun afterScreenStep(s: ProgramSession) {
+        screenLines.addAll(s.takeOutput())
+        screenDone = !s.isWaitingForKey
+        screenView.endHint = screenDone
+        screenView.refresh()
+    }
+
+    private fun abortScreen() {
+        val s = screenSession ?: return
+        if (screenDone) return
+        s.abort()
+        afterScreenStep(s)
+    }
+
+    private fun onScreenTap() {
+        if (screenDone) leaveScreen() else showKeyboard(screenView)
+    }
+
+    private fun leaveScreen() {
+        screenSession = null
+        screenView.visibility = View.GONE
+        keyStrip.visibility = View.GONE
+        consoleView.visibility = View.VISIBLE
+        guard = true
+        try {
+            screenLines.forEach { appendLineRaw(it) }
+            screenLines.clear()
+            printPromptRaw()
+        } finally {
+            guard = false
+        }
+        promptStart = consoleView.text.length
+        lockedText = consoleView.text.toString()
+        scrollToBottom()
+        showKeyboard(consoleView)
+    }
+
+    private fun showKeyboard(v: View) {
+        v.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+    }
+
     private fun continueProgram(session: ProgramSession, typed: String) {
-        // El teclado de Android no tiene Ctrl-C: escribir "^C" y Enter hace de salida de emergencia.
+        // sin Ctrl-C en el teclado de Android: "^C" + Enter aborta
         if (typed.trim() == "^C") {
             session.abort()
         } else {
