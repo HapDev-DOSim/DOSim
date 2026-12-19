@@ -1,39 +1,70 @@
 package com.keylerperales07.projectmountains.resimdos.runtime
 
-/**
- * Cola de teclas que esperan a ser leídas por un programa, como el
- * búfer de teclado del BIOS de un PC.
- *
- * La consola de ReSim DOS trabaja por líneas: el usuario escribe y
- * confirma con Enter. Por eso las teclas no llegan una a una sino por
- * líneas: [pushLine] deposita los caracteres de la línea seguidos del
- * CR (0Dh) que produce la tecla Enter. Un programa que lee "una tecla"
- * recibe así la primera letra, y el Enter queda esperando en el búfer
- * para la lectura siguiente, igual que en un teclado real.
- */
 class KeyboardBuffer {
+    private val cola = ArrayDeque<Int>()
 
-    private val keys = ArrayDeque<Int>()
+    // INT 21h entrega las teclas especiales en dos lecturas: 0 y el scan
+    private var scanPendiente = -1
 
-    /** Deposita la línea tecleada más su Enter. Lo que no cabe en un byte llega como '?'. */
-    fun pushLine(text: String) {
-        for (ch in text) keys.addLast(if (ch.code <= 0xFF) ch.code else '?'.code)
-        keys.addLast(ENTER)
+    fun pushKey(ascii: Int, scan: Int) {
+        cola.addLast(((scan and 0xFF) shl 8) or (ascii and 0xFF))
     }
 
-    /** Saca la tecla más antigua, o null si no hay ninguna. */
-    fun poll(): Int? = keys.removeFirstOrNull()
+    fun pushLine(text: String) {
+        for (ch in text) {
+            val a = Cp437.encode(ch) ?: '?'.code
+            pushKey(a, scanFor(a))
+        }
+        pushKey(ENTER, 0x1C)
+    }
 
-    fun isEmpty(): Boolean = keys.isEmpty()
+    fun poll(): Int? {
+        if (scanPendiente >= 0) {
+            val s = scanPendiente
+            scanPendiente = -1
+            return s
+        }
+        val k = cola.removeFirstOrNull() ?: return null
+        if ((k and 0xFF) != 0) return k and 0xFF
+        scanPendiente = k shr 8
+        return 0
+    }
 
-    /** Hay al menos un Enter en la cola, es decir, una línea entera lista para INT 21h función 0Ah. */
-    fun hasCompleteLine(): Boolean = keys.contains(ENTER)
+    fun takeKey(): Int? {
+        scanPendiente = -1
+        return cola.removeFirstOrNull()
+    }
+
+    fun peekKey(): Int? = cola.firstOrNull()
+
+    fun isEmpty(): Boolean = cola.isEmpty() && scanPendiente < 0
+
+    fun hasCompleteLine(): Boolean = cola.any { (it and 0xFF) == ENTER }
 
     fun clear() {
-        keys.clear()
+        cola.clear()
+        scanPendiente = -1
     }
 
     companion object {
         const val ENTER = 0x0D
+
+        // scan codes del teclado US de 83 teclas
+        private val filas = arrayOf("1234567890-=", "QWERTYUIOP", "ASDFGHJKL;'", "ZXCVBNM,./")
+        private val arranque = intArrayOf(0x02, 0x10, 0x1E, 0x2C)
+
+        fun scanFor(ascii: Int): Int {
+            if (ascii == ENTER) return 0x1C
+            if (ascii == 0x20) return 0x39
+            if (ascii == 0x08) return 0x0E
+            if (ascii == 0x09) return 0x0F
+            if (ascii == 0x1B) return 0x01
+            val up = ascii.toChar().uppercaseChar()
+            for (i in filas.indices) {
+                val pos = filas[i].indexOf(up)
+                if (pos >= 0) return arranque[i] + pos
+            }
+            return 0
+        }
     }
 }
