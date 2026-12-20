@@ -1,66 +1,37 @@
 package com.keylerperales07.projectmountains.resimdos.runtime.asm
 
-/**
- * Las formas de operandos que distingue el 8086. Cada mnemónico de la
- * [OpcodeTable] pertenece a una; las instrucciones de una misma forma
- * aceptan exactamente las mismas combinaciones.
- */
 internal enum class OperandForm {
-    /** Sin operandos: NOP, PUSHF, POPF, CLC, CLD, CBW, DAA, IRET y las instrucciones de cadena (MOVSB, CMPSW...). */
     NONE,
 
-    /** Destino (registro o memoria) y fuente (registro, memoria o inmediato): MOV, ADD, SUB, CMP, AND, OR, XOR, TEST. */
     TWO_WAY,
 
-    /** Dos operandos que se intercambian, sin inmediatos: XCHG. */
     EXCHANGE,
 
-    /** Un solo operando, registro o memoria: INC, DEC, NOT. */
     ONE_RM,
 
-    /** Destino y un contador que en el 8086 solo puede ser 1 o CL: SHL, SHR, SAR, ROL, ROR, RCL, RCR. */
     SHIFT,
 
-    /** Un registro de 16 bits o una palabra de memoria: PUSH, POP. */
     STACK_WORD,
 
-    /** Registro de 16 bits y una dirección de memoria: LEA. */
     LOAD_ADDRESS,
 
-    /** Salto condicional: solo una etiqueta. */
     JUMP_LABEL,
 
-    /**
-     * JMP y CALL: una etiqueta, un registro o palabra de memoria con la dirección
-     * (salto indirecto cercano), una dirección lejana (JMP FAR etiqueta) o una
-     * doble palabra de memoria con segmento y desplazamiento (JMP DWORD PTR [vector]).
-     */
     BRANCH,
 
-    /** RET y RETF, con un número opcional de bytes que se descartan de la pila. */
     RETURN,
 
-    /** INT número. */
     INTERRUPT,
 
-    /** Registro de 16 bits y un puntero lejano en memoria (offset y segmento): LDS, LES. */
     LOAD_POINTER,
 
-    /** IN AL|AX, puerto (número de 0 a 255 o DX). */
     PORT_IN,
 
-    /** OUT puerto, AL|AX (el puerto es un número de 0 a 255 o DX). */
     PORT_OUT,
 
-    /** ESC código, registro o memoria: el escape hacia el coprocesador 8087. */
     ESCAPE
 }
 
-/**
- * [width] es el ancho fijo que ya dice el propio mnemónico (MOVSB = 8,
- * MOVSW = 16); 0 si el ancho sale de los operandos. [acceptsRepeat] marca
- * las instrucciones de cadena, las únicas que admiten REP delante.
- */
 internal class OpcodeEntry(
     val mnemonic: String,
     val op: Op,
@@ -70,20 +41,7 @@ internal class OpcodeEntry(
     val acceptsRepeat: Boolean = false
 )
 
-/**
- * La tabla única de instrucciones: de ella leen el parser (para saber si
- * una palabra es una instrucción y qué operandos admite) y, más
- * adelante, el ensamblador a bytes y el decodificador de binarios.
- *
- * Por ahora cada fila dice mnemónico, instrucción y forma de operandos.
- * La tercera columna prevista en la especificación (los bytes de cada
- * codificación) se agrega con el ensamblador a bytes: hasta que exista
- * quien los lea, las tablas de ModRM que necesitan no sirven de nada.
- * Mientras tanto cada instrucción ocupa una casilla fija
- * ([INSTRUCTION_SLOT_BYTES]).
- */
 internal object OpcodeTable {
-
     private val byMnemonic: Map<String, OpcodeEntry>
 
     init {
@@ -173,7 +131,6 @@ internal object OpcodeTable {
         row("RETF", Op.RETF, OperandForm.RETURN)
         row("INT", Op.INT, OperandForm.INTERRUPT)
 
-        // Como los saltos condicionales, solo reciben una etiqueta. LOOPZ y LOOPNZ son alias.
         row("LOOP", Op.LOOP, OperandForm.JUMP_LABEL)
         row("LOOPE", Op.LOOPE, OperandForm.JUMP_LABEL)
         row("LOOPZ", Op.LOOPE, OperandForm.JUMP_LABEL)
@@ -201,7 +158,6 @@ internal object OpcodeTable {
         byMnemonic = rows.associateBy { it.mnemonic }
     }
 
-    /** Instrucciones del 8086 que la especificación promete pero el roadmap todavía no implementa: ya no queda ninguna. */
     private val pending: Set<String> = emptySet()
 
     private val repeatPrefixes = mapOf(
@@ -212,24 +168,15 @@ internal object OpcodeTable {
         "REPNZ" to RepeatPrefix.WHILE_NOT_EQUAL
     )
 
-    /** Devuelve el prefijo si la palabra es REP, REPE, REPZ, REPNE o REPNZ; null si no. */
     fun repeatPrefix(word: String): RepeatPrefix? = repeatPrefixes[word.uppercase()]
 
     fun find(mnemonic: String): OpcodeEntry? = byMnemonic[mnemonic.uppercase()]
 
     fun isPending(word: String): Boolean = word.uppercase() in pending
 
-    /**
-     * Comprueba que los operandos sean una combinación que el 8086
-     * acepta para esa instrucción y devuelve el ancho de la operación
-     * (8 o 16; 0 si la instrucción no opera sobre datos). Falla antes de
-     * ejecutar nada, para que un error de sintaxis no deje el programa a
-     * medias en pantalla.
-     */
     fun checkOperands(entry: OpcodeEntry, operands: List<Operand>, line: Int): Int {
         fun invalid(): Nothing = throw AsmException("Invalid operand", line)
 
-        // Los destinos lejanos y las dobles palabras solo tienen sentido en JMP y CALL.
         if (entry.form != OperandForm.BRANCH &&
             operands.any { it is Operand.FarPointer || (it is Operand.Memory && it.width == 32) }
         ) {
@@ -291,7 +238,7 @@ internal object OpcodeTable {
                 when (target) {
                     is Operand.Immediate -> if (target.value !in 0..0xFFFF) invalid()
                     is Operand.Register -> if (target.register.width != 16 || isSegment(target)) invalid()
-                    // Un salto indirecto lee una palabra con la dirección (o dos, si es DWORD PTR); BYTE PTR no tiene sentido.
+
                     is Operand.Memory -> if (target.width == 8) invalid()
                     is Operand.FarPointer -> Unit
                 }
@@ -317,7 +264,7 @@ internal object OpcodeTable {
                     is Operand.Immediate -> invalid()
                     is Operand.Register -> {
                         if (target.register.width != 16) invalid()
-                        // POP CS no existe en el 8086 que modelamos: cambiaría de segmento de código a medias.
+
                         if (entry.op == Op.POP && target.register == RegisterName.CS) invalid()
                     }
                     is Operand.Memory -> if (target.width == 8) invalid()
@@ -331,7 +278,7 @@ internal object OpcodeTable {
                 val dest = operands[0]
                 val source = operands[1]
                 if (dest !is Operand.Register || dest.register.group != RegisterGroup.GENERAL16) invalid()
-                // LEA calcula una dirección, así que la fuente tiene que ser memoria: LEA DX, [valor].
+
                 if (source !is Operand.Memory || source.width == 8) invalid()
                 16
             }
@@ -350,13 +297,14 @@ internal object OpcodeTable {
                 width
             }
 
+            // 8086: el contador es 1 o CL (SHL AX, 4 es del 186)
             OperandForm.SHIFT -> {
                 if (operands.size != 2) invalid()
                 val target = operands[0]
                 val count = operands[1]
                 if (target is Operand.Immediate || isSegment(target)) invalid()
                 val width = widthOf(target) ?: invalid()
-                // El 8086 solo desplaza de a 1 bit o tantas veces como diga CL; SHL AX, 4 es del 186.
+
                 val countIsOne = count is Operand.Immediate && count.value == 1
                 val countIsCl = count is Operand.Register && count.register == RegisterName.CL
                 if (!countIsOne && !countIsCl) invalid()
@@ -371,7 +319,6 @@ internal object OpcodeTable {
                 if (dest is Operand.Memory && source is Operand.Memory) invalid()
 
                 if (isSegment(dest) || isSegment(source)) {
-                    // Solo MOV segmento <-> registro de 16 bits; CS no se puede escribir.
                     if (entry.op != Op.MOV) invalid()
                     if (dest !is Operand.Register || source !is Operand.Register) invalid()
                     if (dest.register.group == RegisterGroup.SEGMENT && source.register.group == RegisterGroup.SEGMENT) invalid()
@@ -382,7 +329,7 @@ internal object OpcodeTable {
 
                 val destWidth = widthOf(dest)
                 val sourceWidth = widthOf(source)
-                // Memoria con inmediato y sin BYTE/WORD PTR es ambiguo: el 8086 no puede adivinar el tamaño.
+
                 val width = destWidth ?: sourceWidth ?: invalid()
                 if (destWidth != null && sourceWidth != null && destWidth != sourceWidth) invalid()
 
@@ -401,7 +348,6 @@ internal object OpcodeTable {
         is Operand.Immediate, is Operand.FarPointer -> null
     }
 
-    /** Un puerto de E/S es un número de 0 a 255 o el registro DX. */
     private fun isPort(operand: Operand): Boolean =
         (operand is Operand.Immediate && operand.value in 0..0xFF) ||
             (operand is Operand.Register && operand.register == RegisterName.DX)

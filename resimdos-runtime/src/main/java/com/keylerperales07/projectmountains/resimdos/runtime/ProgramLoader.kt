@@ -49,13 +49,7 @@ class ProgramLoader(
         return processManager.get(process.pid)!!
     }
 
-    /**
-     * Como [execute], pero el programa puede detenerse a esperar el
-     * teclado: devuelve una [ProgramSession] que, si queda esperando
-     * ([ProgramSession.isWaitingForKey]), la consola retoma con cada
-     * línea que escribe el usuario. La usa la consola; los .BAT siguen
-     * llamando a [execute] porque nadie puede teclear dentro de un lote.
-     */
+    // como execute, pero el programa puede quedar esperando teclas
     fun launch(path: String, args: List<String>, shellContext: ShellContext): ProgramSession {
         val process = processManager.start(path)
         val context = ProcessContext(args, shellContext)
