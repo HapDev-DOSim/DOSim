@@ -1,9 +1,11 @@
 package com.keylerperales07.projectmountains.launcher
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.text.InputType
 import android.util.AttributeSet
@@ -30,13 +32,17 @@ class TextScreenView @JvmOverloads constructor(
     private val pFg = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pHint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val glyph = CharArray(1)
+    private val pPix = Paint()
+    private val pix = IntArray(320 * 200)
+    private val dst = Rect()
+    private var bmp: Bitmap? = null
     private var blink = true
     private var fitW = 0f
 
     private val tick = object : Runnable {
         override fun run() {
             blink = !blink
-            if (screen != null && isShown) invalidate()
+            if (screen != null && isShown && screen?.isGraphics != true) invalidate()
             postDelayed(this, BLINK_MS)
         }
     }
@@ -45,6 +51,7 @@ class TextScreenView @JvmOverloads constructor(
         isFocusable = true
         isFocusableInTouchMode = true
         pHint.color = Color.YELLOW
+        pPix.isFilterBitmap = false
     }
 
     fun setFont(tf: Typeface) {
@@ -77,6 +84,10 @@ class TextScreenView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(Color.BLACK)
         val s = screen ?: return
+        if (s.isGraphics) {
+            drawGraphics(canvas, s)
+            return
+        }
         val cw = width / s.columns.toFloat()
         val chh = height / s.rows.toFloat()
         fit(cw)
@@ -96,12 +107,30 @@ class TextScreenView @JvmOverloads constructor(
             canvas.drawRect(x, y + chh * 0.8f, x + cw, y + chh, pBg)
         }
 
-        if (endHint) {
-            val msg = "[ fin del programa - toca o pulsa una tecla ]"
-            pBg.color = Color.BLACK
-            canvas.drawRect(0f, height - chh, width.toFloat(), height.toFloat(), pBg)
-            canvas.drawText(msg, (width - pHint.measureText(msg)) / 2f, height - chh + base, pHint)
+        if (endHint) hint(canvas)
+    }
+
+    private fun drawGraphics(canvas: Canvas, s: TextScreen) {
+        val b = bmp ?: Bitmap.createBitmap(320, 200, Bitmap.Config.ARGB_8888).also { bmp = it }
+        val col = IntArray(4) { s.rgb(it) }
+        for (y in 0 until 200) {
+            for (x in 0 until 320) pix[y * 320 + x] = col[s.pixel(x, y)]
         }
+        b.setPixels(pix, 0, 320, 0, 0, 320, 200)
+        dst.set(0, 0, width, height)
+        canvas.drawBitmap(b, null, dst, pPix)
+        if (endHint) hint(canvas)
+    }
+
+    private fun hint(canvas: Canvas) {
+        fit(width / 80f)
+        val chh = height / 25f
+        val fm = pFg.fontMetrics
+        val base = (chh - (fm.descent - fm.ascent)) / 2f - fm.ascent
+        val msg = "[ fin del programa - toca o pulsa una tecla ]"
+        pBg.color = Color.BLACK
+        canvas.drawRect(0f, height - chh, width.toFloat(), height.toFloat(), pBg)
+        canvas.drawText(msg, (width - pHint.measureText(msg)) / 2f, height - chh + base, pHint)
     }
 
     private fun cell(canvas: Canvas, s: TextScreen, r: Int, c: Int, x: Float, y: Float, cw: Float, chh: Float, base: Float) {
@@ -117,7 +146,7 @@ class TextScreenView @JvmOverloads constructor(
         if ((a and 0x80) != 0 && !blink) return
 
         pFg.color = PALETA[a and 0x0F]
-        glyph[0] = Cp437.decode(code)
+        glyph[0] = Cp437.glyph(code)
         canvas.drawText(glyph, 0, 1, x, y + base, pFg)
     }
 
