@@ -35,13 +35,17 @@ internal class BiosInterrupts(
                 rd(RegisterName.BH)
             )
             0x08 -> {
+                // en gráfico no hay forma de leer una letra del mapa de bits
                 val r = video.cursorRow
                 val c = video.cursorCol
-                wr(RegisterName.AL, video.charAt(r, c))
-                wr(RegisterName.AH, video.attrAt(r, c))
+                wr(RegisterName.AL, if (video.isGraphics) 0 else video.charAt(r, c))
+                wr(RegisterName.AH, if (video.isGraphics) 0 else video.attrAt(r, c))
             }
             0x09 -> video.fill(rd(RegisterName.AL), rd(RegisterName.BL), rd(RegisterName.CX))
-            0x0A -> video.fill(rd(RegisterName.AL), -1, rd(RegisterName.CX))
+            0x0A -> video.fill(rd(RegisterName.AL), if (video.isGraphics) rd(RegisterName.BL) else -1, rd(RegisterName.CX))
+            0x0B -> video.selectColors(rd(RegisterName.BH), rd(RegisterName.BL))
+            0x0C -> video.plot(rd(RegisterName.CX), rd(RegisterName.DX), rd(RegisterName.AL) and 0x7F, (rd(RegisterName.AL) and 0x80) != 0)
+            0x0D -> wr(RegisterName.AL, if (video.isGraphics && rd(RegisterName.CX) < 320 && rd(RegisterName.DX) < 200) video.pixel(rd(RegisterName.CX), rd(RegisterName.DX)) else 0)
             0x0E -> video.teletype(rd(RegisterName.AL))
             0x0F -> {
                 wr(RegisterName.AL, video.mode)
