@@ -19,7 +19,8 @@ internal class ConsoleOutput(private val context: ProcessContext, private val vi
         when (code) {
             0x0A -> endLine()
             0x0D -> Unit
-            else -> pending.append(Cp437.decode(code))
+            0x00 -> Unit
+            else -> pending.append(Cp437.glyph(code))
         }
     }
 
