@@ -5,7 +5,7 @@ internal const val INSTRUCTION_SLOT_BYTES = 3
 
 internal class AsmException(val reason: String, val line: Int? = null, val source: String? = null) : Exception(reason) {
     fun render(): String = when {
-        line == null -> reason
+        line == null || line == 0 -> reason
         source == null -> reason + " in line " + line
         else -> reason + " in line " + line + " of " + source
     }
@@ -35,7 +35,7 @@ internal sealed class RawOperand {
 
 internal sealed class Operand {
     class Register(val register: RegisterName) : Operand()
-    class Immediate(val value: Int) : Operand()
+    class Immediate(val value: Int, val esSegmento: Boolean = false) : Operand()
 
     class FarPointer(val segment: Int, val offset: Int) : Operand()
 
@@ -43,7 +43,8 @@ internal sealed class Operand {
         val base: RegisterName?,
         val offset: Int,
         val segment: RegisterName,
-        val width: Int?
+        val width: Int?,
+        val index: RegisterName? = null
     ) : Operand()
 }
 
@@ -73,12 +74,14 @@ internal class Instruction(
     val condition: Condition?,
     val operands: List<Operand>,
     val width: Int,
-    val repeat: RepeatPrefix = RepeatPrefix.NONE
+    val repeat: RepeatPrefix = RepeatPrefix.NONE,
+    val length: Int = INSTRUCTION_SLOT_BYTES,
+    val orden: Int = 0
 ) {
-    val nextAddress: Int get() = (address + INSTRUCTION_SLOT_BYTES) and 0xFFFF
+    val nextAddress: Int get() = (address + length) and 0xFFFF
 }
 
-internal class DataBlock(val offset: Int, val bytes: ByteArray)
+internal class DataBlock(val offset: Int, val bytes: ByteArray, val reubicar: List<Int> = emptyList())
 
 internal class ImageSegment(
     val name: String,
@@ -86,7 +89,7 @@ internal class ImageSegment(
     val size: Int,
     val isStack: Boolean,
     val dataBlocks: List<DataBlock>,
-    private val instructions: Map<Int, Instruction>
+    val instructions: Map<Int, Instruction>
 ) {
     fun instructionAt(offset: Int): Instruction? = instructions[offset]
 }
