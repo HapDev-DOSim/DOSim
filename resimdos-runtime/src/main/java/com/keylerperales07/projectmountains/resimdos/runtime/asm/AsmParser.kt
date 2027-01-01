@@ -9,7 +9,9 @@ internal class AsmParser(
 
     private val loadSegment: Int,
 
-    private val includeLoader: (String) -> String? = { null }
+    private val includeLoader: (String) -> String? = { null },
+
+    private val medidas: IntArray? = null
 ) {
     private class SegmentBuilder(var name: String, val index: Int, val isStack: Boolean, var counter: Int) {
         var base = 0
@@ -354,8 +356,10 @@ internal class AsmParser(
             splitList(operandText, line).map { readOperand(it, line) }
         }
         pendingCode += PendingCode(line, currentSource, segment.index, segment.counter, entry, repeat, operands)
-        advance(INSTRUCTION_SLOT_BYTES.toLong(), line)
+        advance(largoDe(pendingCode.lastIndex).toLong(), line)
     }
+
+    private fun largoDe(orden: Int): Int = medidas?.get(orden) ?: INSTRUCTION_SLOT_BYTES
 
     private fun readData(unit: Int, operandText: String, line: Int) {
         if (operandText.isEmpty()) throw AsmException("Syntax error", line)
@@ -501,8 +505,8 @@ internal class AsmParser(
         }
 
         val instructions = segmentList.map { HashMap<Int, Instruction>() }
-        for (item in pendingCode) {
-            instructions[item.segmentIndex][item.address] = attributing(item.source) { buildInstruction(item) }
+        for ((orden, item) in pendingCode.withIndex()) {
+            instructions[item.segmentIndex][item.address] = attributing(item.source) { buildInstruction(item, orden) }
         }
         val blocks = segmentList.map { mutableListOf<DataBlock>() }
         for (item in pendingData) {
@@ -585,16 +589,25 @@ internal class AsmParser(
 
     private fun buildData(item: PendingData): DataBlock {
         val buffer = ByteArrayOutputStream()
-        writeElements(item, item.elements, buffer)
-        return DataBlock(item.address, buffer.toByteArray())
+        val reubicar = ArrayList<Int>()
+        writeElements(item, item.elements, buffer, reubicar)
+        return DataBlock(item.address, buffer.toByteArray(), reubicar)
     }
 
-    private fun writeElements(item: PendingData, elements: List<DataElement>, buffer: ByteArrayOutputStream) {
+    private fun nombraSegmento(expr: Expr): Boolean =
+        expr is Expr.Symbol && expr.name !in symbols && segmentBase(expr.name) != null
+
+    private fun writeElements(
+        item: PendingData,
+        elements: List<DataElement>,
+        buffer: ByteArrayOutputStream,
+        reubicar: MutableList<Int>
+    ) {
         for (element in elements) {
             when (element) {
                 is DataElement.Text -> element.chars.forEach { buffer.write(Cp437.encode(it) ?: 0x3F) }
                 is DataElement.Blank -> repeat(item.unit) { buffer.write(0) }
-                is DataElement.Repeat -> repeat(element.count) { writeElements(item, element.elements, buffer) }
+                is DataElement.Repeat -> repeat(element.count) { writeElements(item, element.elements, buffer, reubicar) }
                 is DataElement.Value -> {
                     val value = evaluate(element.expr, item.address, item.line)
                     val allowed = when (item.unit) {
@@ -604,16 +617,20 @@ internal class AsmParser(
                     }
                     if (value !in allowed) throw AsmException("Invalid operand", item.line)
 
+                    if (item.unit == 2 && nombraSegmento(element.expr)) reubicar.add(buffer.size())
                     for (i in 0 until item.unit) buffer.write((value shr (8 * i)) and 0xFF)
                 }
             }
         }
     }
 
-    private fun buildInstruction(item: PendingCode): Instruction {
+    private fun buildInstruction(item: PendingCode, orden: Int): Instruction {
         val operands = item.operands.map { resolveOperand(it, item) }
         val width = OpcodeTable.checkOperands(item.entry, operands, item.line)
-        return Instruction(item.line, item.address, item.entry.op, item.entry.condition, operands, width, item.repeat)
+        return Instruction(
+            item.line, item.address, item.entry.op, item.entry.condition, operands, width, item.repeat,
+            largoDe(orden), orden
+        )
     }
 
     private fun resolveOperand(raw: RawOperand, item: PendingCode): Operand {
@@ -635,7 +652,7 @@ internal class AsmParser(
 
                     if (symbolSegments[name] != item.segmentIndex) throw AsmException("Target in another segment", line)
                 }
-                Operand.Immediate(evaluate(raw.expr, item.address, line))
+                Operand.Immediate(evaluate(raw.expr, item.address, line), nombraSegmento(raw.expr))
             }
         }
     }
